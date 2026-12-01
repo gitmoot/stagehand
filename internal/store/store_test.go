@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -61,7 +62,7 @@ func checkRunLimit(t *testing.T, s *Store) {
 	t.Helper()
 	ctx := context.Background()
 	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
-	if err := s.InsertPipeline(ctx, Pipeline{Name: "p", SpecYAML: []byte("x"), SpecHash: "h", SourceDir: "/", CreatedAt: base, UpdatedAt: base, MaxRunning: 2}); err != nil {
+	if err := s.InsertPipeline(ctx, Pipeline{Name: "p", SpecYAML: []byte("x"), SpecHash: "h", SourceDir: "/", Enabled: true, CreatedAt: base, UpdatedAt: base, MaxRunning: 2}); err != nil {
 		t.Fatal(err)
 	}
 	setCap := func(n int) {
@@ -147,7 +148,7 @@ func TestScheduledRunsCoalesceInsideTheAdmissionTransaction(t *testing.T) {
 	}
 	sr := Run{Pipeline: "p", Trigger: "schedule", SpecYAML: []byte("x"), SpecHash: "h", SourceDir: "/", CreatedAt: base}
 	next := base.Add(time.Hour)
-	old, err := s.CreateRun(ctx, sr, []string{"a"}, &next)
+	old, err := s.CreateRun(ctx, sr, []string{"a"}, &DueSlot{Due: base, SpecHash: "h", Next: next})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -165,23 +166,80 @@ func TestScheduledRunsCoalesceInsideTheAdmissionTransaction(t *testing.T) {
 	if err := s.FinishRun(ctx, old, RunFailed, "a", "boom", base); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.CreateRun(ctx, sr, []string{"a"}, &next); err != nil {
+	later := next.Add(time.Hour)
+	if _, err := s.CreateRun(ctx, sr, []string{"a"}, &DueSlot{Due: next, SpecHash: "h", Next: later}); err != nil {
 		t.Fatal(err)
 	}
-	later := next.Add(time.Hour)
-	if _, err := s.CreateRun(ctx, sr, []string{"a"}, &later); !errors.Is(err, ErrActiveRun) {
+	if _, err := s.CreateRun(ctx, sr, []string{"a"}, &DueSlot{Due: later, SpecHash: "h", Next: later.Add(time.Hour)}); !errors.Is(err, ErrActiveRun) {
 		t.Fatalf("second scheduled run with free slots: %v; want ErrActiveRun", err)
 	}
-	if !dueAt().Equal(next) {
-		t.Fatalf("a refused scheduled run moved next due to %v; want %v", dueAt(), next)
+	if !dueAt().Equal(later) {
+		t.Fatalf("a refused scheduled run moved next due to %v; want %v", dueAt(), later)
 	}
-	if err := s.ResumeRun(ctx, old, []string{"a"}); !errors.Is(err, ErrActiveRun) {
-		t.Fatalf("resumed scheduled run beside a running one: %v; want ErrActiveRun", err)
+	if err := s.ResumeRun(ctx, old, []string{"a"}); !errors.Is(err, ErrActiveRun) || strings.Contains(err.Error(), "max_running") {
+		t.Fatalf("resumed scheduled run beside a running one: %v; want ErrActiveRun naming the scheduled run, not the cap", err)
 	}
 	mr := sr
 	mr.Trigger = "manual"
 	if _, err := s.CreateRun(ctx, mr, []string{"a"}, nil); err != nil {
 		t.Fatalf("manual run beside the scheduled one: %v", err)
+	}
+}
+
+// A scheduler pass records its slot only if the pipeline is still as it read
+// it: a replacement (new spec hash), a moved due time or a disable committed
+// in between refuses the run and the skip and leaves the pipeline untouched.
+// A disable also stops event admission inside the transaction.
+func TestStaleSchedulerPassAndDisableChangeNothing(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(ctx, filepath.Join(t.TempDir(), "stagehand.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	replaced := base.Add(time.Hour)
+	if err := s.InsertPipeline(ctx, Pipeline{Name: "p", SpecYAML: []byte("y"), SpecHash: "h2", SourceDir: "/", Enabled: true, NextDueAt: &replaced, CreatedAt: base, UpdatedAt: base, MaxRunning: 3}); err != nil {
+		t.Fatal(err)
+	}
+	sr := Run{Pipeline: "p", Trigger: "schedule", SpecYAML: []byte("x"), SpecHash: "h", SourceDir: "/", CreatedAt: base}
+	tomorrow := base.Add(24 * time.Hour)
+	for name, slot := range map[string]DueSlot{
+		"old spec":     {Due: replaced, SpecHash: "h", Next: tomorrow},
+		"old due time": {Due: base, SpecHash: "h2", Next: tomorrow},
+	} {
+		if _, err := s.CreateRun(ctx, sr, []string{"a"}, &slot); !errors.Is(err, ErrSlotMoved) {
+			t.Errorf("%s: run %v; want ErrSlotMoved", name, err)
+		}
+		if _, err := s.CreateSkippedRun(ctx, sr, []string{"a"}, tomorrow, slot); !errors.Is(err, ErrSlotMoved) {
+			t.Errorf("%s: skip %v; want ErrSlotMoved", name, err)
+		}
+	}
+	p, err := s.GetPipeline(ctx, "p")
+	if err != nil || p.NextDueAt == nil || !p.NextDueAt.Equal(replaced) {
+		t.Fatalf("pipeline %+v, %v; want next due still %v", p, err, replaced)
+	}
+	if runs, err := s.ListRuns(ctx, "p", 10); err != nil || len(runs) != 0 {
+		t.Fatalf("runs %+v, %v; want none", runs, err)
+	}
+	ev, _, err := s.InsertEvent(ctx, Event{Pipeline: "p", Key: "k", Source: "http", ReceivedAt: base, PayloadPath: "/k"}, 5, func() error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Enabled = false
+	if err := s.UpdatePipeline(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateRun(ctx, sr, []string{"a"}, &DueSlot{Due: replaced, SpecHash: "h2", Next: tomorrow}); !errors.Is(err, ErrSlotMoved) {
+		t.Errorf("scheduled run after a disable: %v; want ErrSlotMoved", err)
+	}
+	er := sr
+	er.Trigger = "event"
+	if _, err := s.CreateEventRun(ctx, er, []string{"a"}, ev.ID); !errors.Is(err, ErrDisabled) {
+		t.Errorf("event run after a disable: %v; want ErrDisabled", err)
+	}
+	if q, err := s.OldestQueuedEvent(ctx, "p"); err != nil || q == nil || q.ID != ev.ID {
+		t.Errorf("event %+v, %v; want it still queued", q, err)
 	}
 }
 
@@ -224,7 +282,7 @@ func TestSkippedRunsAndPipelineLimitedUntil(t *testing.T) {
 	}
 	defer s.Close()
 	base := time.Date(2026, 11, 3, 10, 0, 0, 0, time.UTC)
-	if err := s.InsertPipeline(ctx, Pipeline{Name: "p", SpecYAML: []byte("x"), SpecHash: "h", SourceDir: "/", CreatedAt: base, UpdatedAt: base}); err != nil {
+	if err := s.InsertPipeline(ctx, Pipeline{Name: "p", SpecYAML: []byte("x"), SpecHash: "h", SourceDir: "/", Enabled: true, NextDueAt: &base, CreatedAt: base, UpdatedAt: base}); err != nil {
 		t.Fatal(err)
 	}
 	r := Run{Pipeline: "p", Trigger: "schedule", SpecYAML: []byte("x"), SpecHash: "h", SourceDir: "/", CreatedAt: base}
@@ -233,12 +291,14 @@ func TestSkippedRunsAndPipelineLimitedUntil(t *testing.T) {
 	}
 	later := base.Add(time.Hour + 500*time.Millisecond)
 	earlier := base.Add(time.Hour)
+	due := base
 	for i, until := range []time.Time{later, earlier} {
 		next := base.Add(time.Duration(i+1) * time.Hour)
-		id, err := s.CreateSkippedRun(ctx, r, []string{"a"}, until, next)
+		id, err := s.CreateSkippedRun(ctx, r, []string{"a"}, until, DueSlot{Due: due, SpecHash: "h", Next: next})
 		if err != nil {
 			t.Fatalf("skipped run beside a running one: %v", err)
 		}
+		due = next
 		got, err := s.GetRun(ctx, id)
 		if err != nil || got.State != RunSkipped || got.HaltReason != UsageLimitReason(until) || got.LimitedUntil == nil ||
 			!got.LimitedUntil.Equal(until) || got.FinishedAt == nil {
@@ -268,7 +328,7 @@ func TestSkippedRunIsNotRecordedWhenNextDueFails(t *testing.T) {
 	defer s.Close()
 	base := time.Date(2026, 11, 3, 10, 0, 0, 0, time.UTC)
 	r := Run{Pipeline: "gone", Trigger: "schedule", SpecYAML: []byte("x"), SpecHash: "h", SourceDir: "/", CreatedAt: base}
-	if _, err := s.CreateSkippedRun(ctx, r, []string{"a"}, base.Add(time.Hour), base.Add(time.Hour)); err == nil {
+	if _, err := s.CreateSkippedRun(ctx, r, []string{"a"}, base.Add(time.Hour), DueSlot{Due: base, SpecHash: "h", Next: base.Add(time.Hour)}); err == nil {
 		t.Fatal("recorded a skipped slot for a pipeline whose next due time cannot be written")
 	}
 	if runs, err := s.ListRuns(ctx, "gone", 10); err != nil || len(runs) != 0 {

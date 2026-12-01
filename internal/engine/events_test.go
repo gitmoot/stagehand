@@ -111,30 +111,41 @@ func TestEventRunsNeverOverlapWithinAPipeline(t *testing.T) {
 	}
 }
 
-// peakExec records the most stages running at once. Until want stages have
-// overlapped, each stage waits (up to 5s) for the others, so reaching the
-// peak does not depend on timing; afterwards stages finish at once.
+// peakExec records the most stages running at once. The first want stages
+// block until all of them run together (a shared gate opens at want), so the
+// peak never depends on timing; a stage that sees the gate stay shut for 10s
+// records timedOut and the test fails rather than passing on a lucky run.
 type peakExec struct {
 	want         int
 	mu           sync.Mutex
 	active, peak int
 	ran          int
+	timedOut     bool
+	gate         chan struct{}
+	once         sync.Once
 }
 
 func (p *peakExec) Execute(ctx context.Context, job stage.Job) stage.Result {
 	p.mu.Lock()
+	if p.gate == nil {
+		p.gate = make(chan struct{})
+	}
+	gate := p.gate
 	p.active++
 	p.peak = max(p.peak, p.active)
 	p.ran++
+	if p.active >= p.want {
+		p.once.Do(func() { close(gate) })
+	}
 	p.mu.Unlock()
 	defer func() { p.mu.Lock(); p.active--; p.mu.Unlock() }()
-	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+	select {
+	case <-gate:
+	case <-ctx.Done():
+	case <-time.After(10 * time.Second):
 		p.mu.Lock()
-		reached := p.peak >= p.want
+		p.timedOut = true
 		p.mu.Unlock()
-		if reached {
-			break
-		}
 	}
 	return stage.Result{Outcome: stage.Succeeded}
 }
@@ -152,8 +163,8 @@ func TestMaxRunningRunsEventsConcurrentlyUpToTheLimit(t *testing.T) {
 		}
 	}
 	h.drain()
-	if pe.peak != 3 || pe.ran != 7 {
-		t.Fatalf("peak %d concurrent, %d ran; want 3 and 7", pe.peak, pe.ran)
+	if pe.timedOut || pe.peak != 3 || pe.ran != 7 {
+		t.Fatalf("peak %d concurrent, %d ran, gate timed out %v; want 3, 7, false", pe.peak, pe.ran, pe.timedOut)
 	}
 	runs, _ := h.eng.Runs(context.Background(), "ev", 10)
 	if len(runs) != 7 {
@@ -167,9 +178,10 @@ func TestMaxRunningRunsEventsConcurrentlyUpToTheLimit(t *testing.T) {
 }
 
 // A standalone trigger --wait (no serve) dispatches only its own event and
-// older ones: with free slots it must not start newer events and then wait
+// older ones, and advances only its run and older runs: with free slots it
+// must neither start newer events nor run a newer manual run, and then wait
 // for them before returning (#55 review).
-func TestWaitingForAnEventLeavesNewerEventsQueued(t *testing.T) {
+func TestWaitingForAnEventLeavesNewerWorkAlone(t *testing.T) {
 	h := newHarness(t, nil)
 	h.add("name: ev\nmax_running: 3\nevents: {max_queued: 10}\nstages:\n  - {id: a, cmd: x}\n", true)
 	var ids []int64
@@ -182,6 +194,11 @@ func TestWaitingForAnEventLeavesNewerEventsQueued(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	// The awaited event is admitted, then a manual run arrives behind it.
+	if err := h.eng.startEvents(ctx, "ev", false, ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	manual := h.start("ev")
 	settled := func(ctx context.Context) bool {
 		ev, err := h.eng.Store.GetEvent(ctx, ids[0])
 		if err != nil || ev.State != store.EventStarted {
@@ -201,6 +218,9 @@ func TestWaitingForAnEventLeavesNewerEventsQueued(t *testing.T) {
 			t.Errorf("newer event %d %+v, %v; want it left queued", id, ev, err)
 		}
 	}
+	if r, err := h.eng.Store.GetRun(ctx, manual); err != nil || r.State != store.RunRunning || h.ex.callCount("a") != 1 {
+		t.Errorf("newer manual run %+v, %v, %d executions; want it untouched and only the awaited stage run", r, err, h.ex.callCount("a"))
+	}
 }
 
 // With free slots, a schedule still never starts a second scheduled run, and
@@ -219,13 +239,16 @@ func TestMaxRunningKeepsSchedulesCoalescedBesideEventRuns(t *testing.T) {
 	}
 	byTrigger := func() map[string]int {
 		t.Helper()
-		ids, err := h.eng.Store.ActivePipelineRuns(ctx, "ev")
+		running, scheduled, err := h.eng.Store.RunSlots(ctx, "ev")
 		if err != nil {
 			t.Fatal(err)
 		}
 		n := map[string]int{}
-		for _, r := range ids {
-			n[r.Trigger]++
+		if scheduled > 0 {
+			n["schedule"] = scheduled
+		}
+		if running > scheduled {
+			n["event"] = running - scheduled
 		}
 		return n
 	}
@@ -250,8 +273,8 @@ func TestMaxRunningKeepsSchedulesCoalescedBesideEventRuns(t *testing.T) {
 	if ps := st.Pipelines[0]; ps.MaxRunning != 3 || len(ps.ActiveRunIDs) != 3 || ps.QueuedEvents != 2 || ps.ActiveRunID == nil || *ps.ActiveRunID != ps.ActiveRunIDs[0] {
 		t.Fatalf("status %+v; want 3/3 running, 2 queued", ps)
 	}
-	sched, _ := h.eng.Store.ActivePipelineRuns(ctx, "ev")
-	if err := h.eng.Store.FinishRun(ctx, sched[0].ID, store.RunSucceeded, "", "", h.now); err != nil {
+	sched, _ := h.eng.Store.ActiveRunIDs(ctx, "ev") // the scheduled run is the oldest
+	if err := h.eng.Store.FinishRun(ctx, sched[0], store.RunSucceeded, "", "", h.now); err != nil {
 		t.Fatal(err)
 	}
 	// The schedule became due before the queued events arrived: it goes first.
@@ -451,7 +474,7 @@ func TestPayloadDeletedAtTheMomentTheRunSucceeds(t *testing.T) {
 	}
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		busy, err := h.eng.advanceAll(ctx, nil, "")
+		busy, err := h.eng.advanceAll(ctx, nil, "", 0)
 		if err != nil {
 			t.Fatal(err)
 		}

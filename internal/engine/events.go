@@ -170,59 +170,60 @@ func (e *Engine) startEvents(ctx context.Context, only string, yieldToSchedule b
 		if !p.Enabled || (only != "" && p.Name != only) {
 			continue
 		}
+		ev, err := e.Store.OldestQueuedEvent(ctx, p.Name)
+		if err != nil || ev == nil || (through != 0 && ev.ID > through) {
+			if err != nil {
+				errs = append(errs, err)
+			}
+			continue
+		}
 		sp, err := spec.Load(p.SpecYAML)
 		if err != nil {
 			continue
 		}
-		running, err := e.Store.ActivePipelineRuns(ctx, p.Name)
+		running, scheduled, err := e.Store.RunSlots(ctx, p.Name)
 		if err != nil {
 			errs = append(errs, err)
 			continue
 		}
-		for free := sp.RunLimit() - len(running); free > 0; free-- {
-			ev, err := e.Store.OldestQueuedEvent(ctx, p.Name)
-			if err != nil || ev == nil || (through != 0 && ev.ID > through) {
-				if err != nil {
-					errs = append(errs, err)
-				}
-				break
-			}
+		ids := stageIDs(sp)
+		for ; running < sp.RunLimit(); running++ {
 			// Yield to an older due schedule only when this loop also runs
 			// schedules and the schedule can take a slot now; otherwise
 			// nothing would dispatch it and the events would wait for it.
-			if yieldToSchedule && scheduleCanFire(sp, p, running, e.now()) && !eventBeforeSchedule(ev, p) {
+			if yieldToSchedule && scheduleCanFire(sp, p, running, scheduled, e.now()) && !eventBeforeSchedule(ev, p) {
 				break // the due schedule is older; it goes first
 			}
 			id, err := e.Store.CreateEventRun(ctx, store.Run{
 				Pipeline: p.Name, Trigger: "event", SpecYAML: p.SpecYAML, SpecHash: p.SpecHash,
 				SourceDir: p.SourceDir, CreatedAt: e.now(),
-			}, stageIDs(sp), ev.ID)
-			if errors.Is(err, store.ErrActiveRun) || errors.Is(err, store.ErrNotFound) {
-				break // lost a race; the next pass retries
+			}, ids, ev.ID)
+			if errors.Is(err, store.ErrActiveRun) || errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrDisabled) {
+				break // lost a race, or the pipeline was disabled meanwhile
 			}
 			if err != nil {
 				errs = append(errs, err)
 				break
 			}
 			e.Log.Info("run created", "pipeline", p.Name, "run", id, "trigger", "event", "event", ev.ID, "key", ev.Key)
+			if ev, err = e.Store.OldestQueuedEvent(ctx, p.Name); err != nil || ev == nil || (through != 0 && ev.ID > through) {
+				if err != nil {
+					errs = append(errs, err)
+				}
+				break
+			}
 		}
 	}
 	return errors.Join(errs...)
 }
 
 // scheduleCanFire reports whether the pipeline's schedule is due and may
-// start a run now: schedules keep coalescing, so a schedule never starts a
-// second scheduled run while one is running, and it needs a free run slot.
-func scheduleCanFire(sp spec.Spec, p store.Pipeline, running []store.Run, now time.Time) bool {
-	if sp.Schedule == nil || p.NextDueAt == nil || now.Before(*p.NextDueAt) || len(running) >= sp.RunLimit() {
-		return false
-	}
-	for _, r := range running {
-		if r.Trigger == "schedule" {
-			return false
-		}
-	}
-	return true
+// start a run now, given its running runs and how many of them are
+// scheduled: schedules keep coalescing, so a schedule never starts a second
+// scheduled run while one is running, and it needs a free run slot.
+func scheduleCanFire(sp spec.Spec, p store.Pipeline, running, scheduled int, now time.Time) bool {
+	return sp.Schedule != nil && p.NextDueAt != nil && !now.Before(*p.NextDueAt) &&
+		running < sp.RunLimit() && scheduled == 0
 }
 
 // applyRetention deletes the run directory and payload of every succeeded

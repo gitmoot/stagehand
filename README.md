@@ -536,10 +536,13 @@ WantedBy=multi-user.target
 
 ### Upgrading and rolling back
 
-1. Check that nothing is running: `stagehand status --json` shows `active_run_ids: []` for every pipeline.
-2. Put the new binary next to the old one, then `mv` it over `/usr/local/bin/stagehand`. Renaming
+1. Check that nothing is running: `stagehand status --json` shows `active_run_id: null` for every
+   pipeline (and, from the version that added it, `active_run_ids: []`).
+2. `systemctl stop stagehand`, then copy `$STAGEHAND_HOME/stagehand.db` somewhere safe. This copy is
+   the rollback.
+3. Put the new binary next to the old one, then `mv` it over `/usr/local/bin/stagehand`. Renaming
    on the same filesystem is atomic and avoids "text file busy".
-3. `systemctl restart stagehand`, then check `stagehand version` and `GET /status`.
+4. `systemctl start stagehand`, then check `stagehand version` and `GET /status`.
 
 To roll back, do the same with the previous binary. The database only gets new migrations: an older
 binary refuses a newer schema rather than misreading it (`database schema version N is newer than

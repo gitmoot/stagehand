@@ -531,12 +531,12 @@ func (e *Engine) schedule(ctx context.Context) error {
 		if err != nil || sp.Schedule == nil {
 			continue
 		}
-		running, err := e.Store.ActivePipelineRuns(ctx, p.Name)
+		running, scheduled, err := e.Store.RunSlots(ctx, p.Name)
 		if err != nil {
 			errs = append(errs, err)
 			continue
 		}
-		if !scheduleCanFire(sp, p, running, now) {
+		if !scheduleCanFire(sp, p, running, scheduled, now) {
 			continue // fire once a scheduled run settles and a slot is free
 		}
 		if sp.Events != nil {
@@ -554,19 +554,20 @@ func (e *Engine) schedule(ctx context.Context) error {
 			errs = append(errs, err)
 			continue
 		}
-		next := NextDue(*sp.Schedule, now, e.Jitter)
+		// The slot is recorded only if the pipeline is still as read here
+		// (same spec, same due time, enabled), and the due time moves only
+		// with the run or skip that records it: losing a race to a
+		// replacement, a disable or another start changes nothing.
+		slot := store.DueSlot{Due: *p.NextDueAt, SpecHash: p.SpecHash, Next: NextDue(*sp.Schedule, now, e.Jitter)}
 		if until != nil {
 			// A usage limit still holds: record the slot as skipped,
 			// without starting anything, and move on to the next slot in
 			// the same transaction, so a slot is never recorded twice.
-			if _, err := e.skipRun(ctx, p, sp, "schedule", *until, next); err != nil {
-				errs = append(errs, err)
-			}
-			continue
+			_, err = e.skipRun(ctx, p, sp, "schedule", *until, slot)
+		} else {
+			_, err = e.createRun(ctx, p, sp, "schedule", &slot)
 		}
-		// The due time moves only with the run it starts: losing the slot
-		// to another start leaves the schedule due for the next pass.
-		if _, err := e.createRun(ctx, p, sp, "schedule", &next); err != nil && !errors.Is(err, store.ErrActiveRun) {
+		if err != nil && !errors.Is(err, store.ErrActiveRun) && !errors.Is(err, store.ErrSlotMoved) {
 			errs = append(errs, err)
 		}
 	}

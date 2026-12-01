@@ -186,6 +186,15 @@ func (s *Store) CreateEventRun(ctx context.Context, r Run, stageIDs []string, ev
 		return 0, err
 	}
 	defer tx.Rollback()
+	// A disable committed after the dispatcher read the pipeline leaves the
+	// rest of its queue waiting.
+	var enabled bool
+	if err := tx.QueryRowContext(ctx, `SELECT enabled FROM pipelines WHERE name=?`, r.Pipeline).Scan(&enabled); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+	if !enabled {
+		return 0, fmt.Errorf("pipeline %q: %w", r.Pipeline, ErrDisabled)
+	}
 	if err := checkRunSlot(ctx, tx, r.Pipeline, r.Trigger); err != nil {
 		return 0, err
 	}
