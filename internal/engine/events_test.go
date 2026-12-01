@@ -196,7 +196,7 @@ func TestWaitingForAnEventLeavesOtherWorkAlone(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	before := h.start("ev")
-	if err := h.eng.startEvents(ctx, "ev", false, ids[0]); err != nil {
+	if _, err := h.eng.startEvents(ctx, "ev", false, ids[0]); err != nil {
 		t.Fatal(err)
 	}
 	after := h.start("ev")
@@ -359,7 +359,7 @@ func TestWaitingSettlesARunThatCanNoLongerProgress(t *testing.T) {
 // in order, even when its own run settles first; a newer event stays queued
 // (#55 review).
 func TestWaitingDrainsOlderEventsItAdmits(t *testing.T) {
-	h := newHarness(t, map[string][]string{"a": {"ok-later", "ok"}})
+	h := newHarness(t, nil)
 	h.ex.release = make(chan struct{})
 	h.add("name: ev\nmax_running: 2\nevents: {max_queued: 10}\nstages:\n  - {id: a, cmd: x}\n  - {id: b, cmd: x, needs: [a]}\n", true)
 	var ids []int64
@@ -369,6 +369,10 @@ func TestWaitingDrainsOlderEventsItAdmits(t *testing.T) {
 			t.Fatal(err)
 		}
 		ids = append(ids, res.Event.ID)
+	}
+	h.ex.hold = func(job stage.Job) bool { // the older event's stage a
+		ev, err := h.eng.Store.GetEvent(context.Background(), ids[0])
+		return err == nil && job.RunID == ev.RunID && job.Stage.ID == "a"
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -400,6 +404,43 @@ func TestWaitingDrainsOlderEventsItAdmits(t *testing.T) {
 	}
 	if ev, err := h.eng.Store.GetEvent(ctx, ids[2]); err != nil || ev.State != store.EventQueued {
 		t.Errorf("newer event %+v, %v; want queued", ev, err)
+	}
+}
+
+// A resumed run of an older event is not part of a later waiter's drain:
+// with a free slot the waiter runs its own event and leaves the resume to
+// the dispatcher (#55 review).
+func TestWaitingLeavesAResumedOlderEventAlone(t *testing.T) {
+	h := newHarness(t, map[string][]string{"a": {"fail", "ok"}})
+	h.add("name: ev\nmax_running: 2\nevents: {max_queued: 10}\nstages:\n  - {id: a, cmd: x}\n", true)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	older, err := h.trigger("", "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.eng.Loop(ctx, LoopOptions{Events: true, Pipeline: "ev", EventsThrough: older.Event.ID, Done: h.eventSettled(older.Event.ID)}); err != nil {
+		t.Fatal(err)
+	}
+	ev, err := h.eng.Store.GetEvent(ctx, older.Event.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.eng.Resume(ctx, ev.RunID, ""); err != nil {
+		t.Fatal(err)
+	}
+	res, err := h.trigger("", "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.eng.Loop(ctx, LoopOptions{Events: true, Pipeline: "ev", EventsThrough: res.Event.ID, Done: h.eventSettled(res.Event.ID)}); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := h.eng.Store.GetRun(ctx, ev.RunID); err != nil || r.State != store.RunRunning {
+		t.Errorf("resumed run %+v, %v; want it left running for the dispatcher", r, err)
+	}
+	if n := h.ex.callCount("a"); n != 2 {
+		t.Errorf("%d stage executions; want the older event's first attempt and the awaited run's", n)
 	}
 }
 
@@ -465,7 +506,7 @@ func TestMaxRunningKeepsSchedulesCoalescedBesideEventRuns(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := h.eng.startEvents(ctx, "", true, 0); err != nil {
+	if _, err := h.eng.startEvents(ctx, "", true, 0); err != nil {
 		t.Fatal(err)
 	}
 	if n := byTrigger(); n["schedule"] != 1 || n["event"] != 2 {
@@ -483,7 +524,7 @@ func TestMaxRunningKeepsSchedulesCoalescedBesideEventRuns(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The schedule became due before the queued events arrived: it goes first.
-	if err := h.eng.startEvents(ctx, "", true, 0); err != nil {
+	if _, err := h.eng.startEvents(ctx, "", true, 0); err != nil {
 		t.Fatal(err)
 	}
 	if n := byTrigger(); n["event"] != 2 || n["schedule"] != 0 {
@@ -674,7 +715,7 @@ func TestPayloadDeletedAtTheMomentTheRunSucceeds(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	if err := h.eng.startEvents(ctx, "", true, 0); err != nil {
+	if _, err := h.eng.startEvents(ctx, "", true, 0); err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(10 * time.Second)
@@ -917,7 +958,7 @@ func TestDueScheduleDoesNotStarveQueuedEvents(t *testing.T) {
 		if err := h.eng.schedule(ctx); err != nil {
 			t.Fatal(err)
 		}
-		if err := h.eng.startEvents(ctx, "", true, 0); err != nil {
+		if _, err := h.eng.startEvents(ctx, "", true, 0); err != nil {
 			t.Fatal(err)
 		}
 		runs, _ := h.eng.Runs(ctx, "ev", 10)

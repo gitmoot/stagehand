@@ -29,8 +29,12 @@ type fakeExec struct {
 	cleanupFails int
 	// keepResource skips Release, as if confirming the cleanup failed.
 	keepResource bool
-	// release ends "fail-later" (then fails) and "ok-later" (then succeeds) steps.
+	// release ends "fail-later" (then fails) and "ok-later" (then succeeds)
+	// steps, and attempts hold selects.
 	release chan struct{}
+	// hold, if set, turns an "ok" step of the jobs it selects into
+	// "ok-later", so a test gates one run by identity, not arrival order.
+	hold func(stage.Job) bool
 }
 
 func (f *fakeExec) Execute(ctx context.Context, job stage.Job) stage.Result {
@@ -46,6 +50,9 @@ func (f *fakeExec) Execute(ctx context.Context, job stage.Job) stage.Result {
 		}
 	}
 	f.mu.Unlock()
+	if step == "ok" && f.hold != nil && f.hold(job) {
+		step = "ok-later"
+	}
 	if job.Track != nil {
 		_ = job.Track("fake:" + id)
 		defer func() {
