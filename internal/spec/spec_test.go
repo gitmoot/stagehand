@@ -61,6 +61,8 @@ func TestInvalidSpecs(t *testing.T) {
 		{"no executor", "name: p\nstages:\n  - {id: a}\n", "set cmd"},
 		{"relative cwd", "name: p\nstages:\n  - {id: a, cmd: x, cwd: rel}\n", "absolute"},
 		{"agent key on shell", "name: p\nstages:\n  - {id: a, cmd: x, max_cost: 1}\n", "only for agent"},
+		{"negative max_running", "name: p\nmax_running: -1\nstages:\n  - {id: a, cmd: x}\n", "max_running -1"},
+		{"max_running over limit", "name: p\nmax_running: 65\nstages:\n  - {id: a, cmd: x}\n", "max_running 65"},
 		{"reserved env", "name: p\nstages:\n  - {id: a, cmd: x, env_keys: [STAGEHAND_WORK]}\n", "reserved"},
 		{"retry too high", "name: p\nstages:\n  - {id: a, cmd: x, retry: 99}\n", "retry"},
 		{"short interval", "name: p\nschedule: {interval: 10s}\nstages:\n  - {id: a, cmd: x}\n", "shorter"},

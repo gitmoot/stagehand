@@ -111,8 +111,120 @@ func TestEventRunsNeverOverlapWithinAPipeline(t *testing.T) {
 	}
 }
 
+// peakExec records the most stages running at once and holds each briefly so
+// concurrent runs overlap.
+type peakExec struct {
+	mu           sync.Mutex
+	active, peak int
+	ran          int
+}
+
+func (p *peakExec) Execute(ctx context.Context, job stage.Job) stage.Result {
+	p.mu.Lock()
+	p.active++
+	p.peak = max(p.peak, p.active)
+	p.ran++
+	p.mu.Unlock()
+	defer func() { p.mu.Lock(); p.active--; p.mu.Unlock() }()
+	time.Sleep(150 * time.Millisecond)
+	return stage.Result{Outcome: stage.Succeeded}
+}
+
+// max_running: 3 runs queued events of one pipeline three at a time, never
+// more, and every event still runs exactly once (#55).
+func TestMaxRunningRunsEventsConcurrentlyUpToTheLimit(t *testing.T) {
+	h := newHarness(t, nil)
+	pe := &peakExec{}
+	h.eng.Executors[spec.KindShell] = pe
+	h.add("name: ev\nmax_running: 3\nevents: {max_queued: 10}\nstages:\n  - {id: a, cmd: x}\n", true)
+	for range 7 {
+		if _, err := h.trigger("", "x"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.drain()
+	if pe.peak != 3 || pe.ran != 7 {
+		t.Fatalf("peak %d concurrent, %d ran; want 3 and 7", pe.peak, pe.ran)
+	}
+	runs, _ := h.eng.Runs(context.Background(), "ev", 10)
+	if len(runs) != 7 {
+		t.Fatalf("%d runs, want 7", len(runs))
+	}
+	for _, r := range runs {
+		if r.State != store.RunSucceeded {
+			t.Errorf("run %d %s", r.ID, r.State)
+		}
+	}
+}
+
+// With free slots, a schedule still never starts a second scheduled run, and
+// a due schedule waiting on its running run does not hold events back; once
+// it can fire, an older due schedule takes the next slot before newer events.
+func TestMaxRunningKeepsSchedulesCoalescedBesideEventRuns(t *testing.T) {
+	h := newHarness(t, nil)
+	h.add("name: ev\nmax_running: 3\nschedule: {interval: 1h}\nevents: {max_queued: 10}\nstages:\n  - {id: a, cmd: x}\n", true)
+	ctx := context.Background()
+	if err := h.eng.schedule(ctx); err != nil {
+		t.Fatal(err)
+	}
+	h.now = h.now.Add(2 * time.Hour)
+	if err := h.eng.schedule(ctx); err != nil {
+		t.Fatal(err)
+	}
+	byTrigger := func() map[string]int {
+		t.Helper()
+		ids, err := h.eng.Store.ActivePipelineRuns(ctx, "ev")
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := map[string]int{}
+		for _, r := range ids {
+			n[r.Trigger]++
+		}
+		return n
+	}
+	if n := byTrigger(); n["schedule"] != 1 || len(n) != 1 {
+		t.Fatalf("running %v; want one scheduled run despite free slots", n)
+	}
+	for range 4 {
+		if _, err := h.trigger("", "x"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := h.eng.startEvents(ctx, "", true); err != nil {
+		t.Fatal(err)
+	}
+	if n := byTrigger(); n["schedule"] != 1 || n["event"] != 2 {
+		t.Fatalf("running %v; want the scheduled run plus two event runs", n)
+	}
+	st, err := h.eng.Status(ctx, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ps := st.Pipelines[0]; ps.MaxRunning != 3 || len(ps.ActiveRunIDs) != 3 || ps.QueuedEvents != 2 || ps.ActiveRunID == nil || *ps.ActiveRunID != ps.ActiveRunIDs[0] {
+		t.Fatalf("status %+v; want 3/3 running, 2 queued", ps)
+	}
+	sched, _ := h.eng.Store.ActivePipelineRuns(ctx, "ev")
+	if err := h.eng.Store.FinishRun(ctx, sched[0].ID, store.RunSucceeded, "", "", h.now); err != nil {
+		t.Fatal(err)
+	}
+	// The schedule became due before the queued events arrived: it goes first.
+	if err := h.eng.startEvents(ctx, "", true); err != nil {
+		t.Fatal(err)
+	}
+	if n := byTrigger(); n["event"] != 2 || n["schedule"] != 0 {
+		t.Fatalf("running %v; events must yield the slot to the older due schedule", n)
+	}
+	if err := h.eng.schedule(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := byTrigger(); n["schedule"] != 1 || n["event"] != 2 {
+		t.Fatalf("running %v; want the due schedule in the freed slot", n)
+	}
+}
+
 // overlapExec turns limitedExec's overlap check on for shell stages without
-// its concurrency limit, to prove the one-run-per-pipeline rule alone keeps
+// its concurrency limit, to prove the default max_running of 1 alone keeps
 // event runs sequential.
 type overlapExec struct{ inner *limitedExec }
 

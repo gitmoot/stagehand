@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -37,6 +38,79 @@ func TestOpenUpgradesAnExistingVersion1Home(t *testing.T) {
 	defer s.Close()
 	if _, err := s.PendingCleanups(context.Background()); err != nil {
 		t.Fatalf("pending cleanups on an upgraded home: %v", err)
+	}
+	// The upgrade also drops the one-running-run index (#55).
+	checkRunLimit(t, s)
+}
+
+// A fresh home enforces max_running on every way a run becomes running.
+func TestRunLimitHoldsForNewEventAndResumedRuns(t *testing.T) {
+	s, err := Open(context.Background(), filepath.Join(t.TempDir(), "stagehand.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	checkRunLimit(t, s)
+}
+
+// checkRunLimit fills a limit of 2 with a new run and an event run, then
+// shows a third run, event run and resume are each refused until one
+// settles, while a limit of 1 still refuses the second run.
+func checkRunLimit(t *testing.T, s *Store) {
+	t.Helper()
+	ctx := context.Background()
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	if err := s.InsertPipeline(ctx, Pipeline{Name: "p", SpecYAML: []byte("x"), SpecHash: "h", SourceDir: "/", CreatedAt: base, UpdatedAt: base}); err != nil {
+		t.Fatal(err)
+	}
+	r := Run{Pipeline: "p", Trigger: "manual", SpecYAML: []byte("x"), SpecHash: "h", SourceDir: "/", CreatedAt: base}
+	first, err := s.CreateRun(ctx, r, []string{"a"}, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateRun(ctx, r, []string{"a"}, 1); !errors.Is(err, ErrActiveRun) {
+		t.Fatalf("second run under limit 1: %v; want ErrActiveRun", err)
+	}
+	var events []Event
+	for _, key := range []string{"k1", "k2"} {
+		ev, _, err := s.InsertEvent(ctx, Event{Pipeline: "p", Key: key, Source: "http", ReceivedAt: base, PayloadPath: "/" + key}, 5, func() error { return nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		events = append(events, ev)
+	}
+	er := r
+	er.Trigger = "event"
+	if _, err := s.CreateEventRun(ctx, er, []string{"a"}, events[0].ID, 2); err != nil {
+		t.Fatalf("event run in the second slot: %v", err)
+	}
+	if _, err := s.CreateRun(ctx, r, []string{"a"}, 2); !errors.Is(err, ErrActiveRun) {
+		t.Fatalf("third run under limit 2: %v; want ErrActiveRun", err)
+	}
+	if _, err := s.CreateEventRun(ctx, er, []string{"a"}, events[1].ID, 2); !errors.Is(err, ErrActiveRun) {
+		t.Fatalf("third event run under limit 2: %v; want ErrActiveRun", err)
+	}
+	if ev, err := s.OldestQueuedEvent(ctx, "p"); err != nil || ev == nil || ev.ID != events[1].ID {
+		t.Fatalf("refused event %+v, %v; want it still queued", ev, err)
+	}
+	if ids, err := s.ActiveRunIDs(ctx, "p"); err != nil || len(ids) != 2 || ids[0] != first {
+		t.Fatalf("active runs %v, %v; want two, oldest %d first", ids, err, first)
+	}
+	if err := s.FinishRun(ctx, first, RunFailed, "a", "boom", base); err != nil {
+		t.Fatal(err)
+	}
+	third, err := s.CreateRun(ctx, r, []string{"a"}, 2)
+	if err != nil {
+		t.Fatalf("run in a freed slot: %v", err)
+	}
+	if err := s.ResumeRun(ctx, first, []string{"a"}, 2); !errors.Is(err, ErrActiveRun) {
+		t.Fatalf("resume into a full pipeline: %v; want ErrActiveRun", err)
+	}
+	if err := s.FinishRun(ctx, third, RunCancelled, "", "", base); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ResumeRun(ctx, first, []string{"a"}, 2); err != nil {
+		t.Fatalf("resume into a freed slot: %v", err)
 	}
 }
 
@@ -83,7 +157,7 @@ func TestSkippedRunsAndPipelineLimitedUntil(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := Run{Pipeline: "p", Trigger: "schedule", SpecYAML: []byte("x"), SpecHash: "h", SourceDir: "/", CreatedAt: base}
-	if _, err := s.CreateRun(ctx, r, []string{"a"}); err != nil {
+	if _, err := s.CreateRun(ctx, r, []string{"a"}, 1); err != nil {
 		t.Fatal(err)
 	}
 	later := base.Add(time.Hour + 500*time.Millisecond)

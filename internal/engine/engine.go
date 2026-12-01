@@ -232,12 +232,24 @@ func (e *Engine) createRun(ctx context.Context, p store.Pipeline, sp spec.Spec, 
 	id, err := e.Store.CreateRun(ctx, store.Run{
 		Pipeline: p.Name, Trigger: trigger, SpecYAML: p.SpecYAML, SpecHash: p.SpecHash,
 		SourceDir: p.SourceDir, CreatedAt: e.now(),
-	}, stageIDs(sp))
+	}, stageIDs(sp), sp.RunLimit())
 	if err == nil {
 		e.Log.Info("run created", "pipeline", p.Name, "run", id, "trigger", trigger)
 		e.signal()
 	}
 	return id, err
+}
+
+// runLimit is the pipeline's current max_running, read from its registered
+// spec so a raised limit also applies to resuming an older run. A run whose
+// pipeline is gone or unreadable falls back to its own snapshot.
+func (e *Engine) runLimit(ctx context.Context, pipeline string, snapshot spec.Spec) int {
+	if p, err := e.Store.GetPipeline(ctx, pipeline); err == nil {
+		if sp, err := spec.Load(p.SpecYAML); err == nil {
+			return sp.RunLimit()
+		}
+	}
+	return snapshot.RunLimit()
 }
 
 // skipRun records a run that a usage limit lasting until until skips before
@@ -306,7 +318,7 @@ func (e *Engine) Resume(ctx context.Context, runID int64, from string) (pipeline
 			ids = append(ids, st.StageID)
 		}
 	}
-	if err := e.Store.ResumeRun(ctx, runID, ids); err != nil {
+	if err := e.Store.ResumeRun(ctx, runID, ids, e.runLimit(ctx, run.Pipeline, sp)); err != nil {
 		return "", err
 	}
 	e.Log.Info("run resumed", "run", runID, "from", from, "stages", ids)

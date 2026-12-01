@@ -391,6 +391,49 @@ func TestRecoverParksCrashedAttemptAndCleansItsResource(t *testing.T) {
 	}
 }
 
+// A crash with several runs of one pipeline running (#55) parks every one of
+// them and cleans every tracked resource, not only the first run's.
+func TestRecoverParksEveryRunningRunOfAPipeline(t *testing.T) {
+	h := newHarness(t, nil)
+	h.add("name: p\nmax_running: 2\nstages:\n  - {id: a, cmd: x, retry: 3}\n", false)
+	ids := []int64{h.start("p"), h.start("p")}
+	ctx := context.Background()
+	now := h.now
+	for i, id := range ids {
+		stages, _ := h.eng.Store.ListStages(ctx, id)
+		st := stages[0]
+		st.Attempts = 1
+		st.StartedAt = &now
+		if err := h.eng.Store.StartAttempt(ctx, st, store.Attempt{RunID: id, StageID: "a", Attempt: 1, LogPath: "x", StartedAt: now}); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.eng.Store.TrackResource(ctx, id, "a", 1, fmt.Sprintf("fake:crashed-%d", i), now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := h.eng.Recover(ctx); err != nil {
+		t.Fatal(err)
+	}
+	cleaned := slices.Sorted(slices.Values(h.ex.cleaned))
+	if !slices.Equal(cleaned, []string{"fake:crashed-0", "fake:crashed-1"}) {
+		t.Errorf("cleaned %v, want both runs' resources", cleaned)
+	}
+	loopCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := h.eng.Loop(loopCtx, LoopOptions{Only: map[int64]bool{ids[0]: true, ids[1]: true}, UntilIdle: true}); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range ids {
+		d, err := h.eng.Run(ctx, id)
+		if err != nil || d.State != store.RunFailed || !strings.Contains(d.HaltReason, "interrupted") {
+			t.Errorf("run %d %s (%s), %v; want failed as interrupted", id, d.State, d.HaltReason, err)
+		}
+	}
+	if h.ex.callCount("a") != 0 {
+		t.Error("a crashed attempt was retried automatically")
+	}
+}
+
 func TestRunKeepsItsSpecSnapshot(t *testing.T) {
 	h := newHarness(t, nil)
 	h.add("name: p\nstages:\n  - {id: a, cmd: x}\n", false)

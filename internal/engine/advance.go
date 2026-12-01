@@ -531,13 +531,13 @@ func (e *Engine) schedule(ctx context.Context) error {
 		if err != nil || sp.Schedule == nil {
 			continue
 		}
-		active, err := e.Store.HasActiveRun(ctx, p.Name)
+		running, err := e.Store.ActivePipelineRuns(ctx, p.Name)
 		if err != nil {
 			errs = append(errs, err)
 			continue
 		}
-		if active {
-			continue // fire as soon as the active run settles
+		if !scheduleCanFire(sp, p, running, now) {
+			continue // fire once a scheduled run settles and a slot is free
 		}
 		if sp.Events != nil {
 			ev, err := e.Store.OldestQueuedEvent(ctx, p.Name)
