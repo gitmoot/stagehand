@@ -387,7 +387,9 @@ stagehand trigger deck-review --event-id msg-123 --payload-file mail.eml [--cont
 - Needs no signature: whoever can run it can already read the home.
 - `--wait` waits for the event's run and exits non-zero unless it succeeded. If no `serve` is
   running, it runs its own pipeline's queued events itself (in order, up to and including this
-  one) and returns as soon as this event's run ends.
+  one) and returns once those runs have ended. Newer events and other runs are left for `serve`
+  or a later command; if the pipeline is at `max_running`, it runs only the oldest running run
+  until a slot frees.
 
 Related commands:
 

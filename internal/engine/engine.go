@@ -419,15 +419,17 @@ type LoopOptions struct {
 	// Pipeline, when set, limits event starts and advancing to this one
 	// pipeline.
 	Pipeline string
-	// EventsThrough, when non-zero, starts only events with an id up to
-	// it, and launches stages only for the work that event needs. Each pass
-	// first settles what needs no launch (cancels, finished attempts, runs
-	// that can no longer progress); then, until the event has a run, only
-	// the pipeline's oldest running run (the next slot to free) may launch,
-	// and once it has one, only that run. Every other run of the pipeline
-	// is still advanced without launching anything, so stages already
-	// started fold and honour cancels; a caller waiting for one event
-	// neither starts nor waits for other work.
+	// EventsThrough, when non-zero, drains the pipeline's events in order
+	// through that id and no further. Each pass first settles what needs no
+	// launch (cancels, finished attempts, runs that can no longer
+	// progress), then starts events up to the id, then launches stages only
+	// for runs of those events (the target and older ones); while none has
+	// a run and the target is still queued, the pipeline's oldest running
+	// run (the next slot to free) may launch instead. Other runs are only
+	// folded, so their started stages still fold and honour cancels. Done
+	// is honoured only once no run of those events is running: a caller
+	// waiting for one event neither takes on newer work nor strands older
+	// events it admitted.
 	EventsThrough int64
 	// Done, when set, ends the loop as soon as it reports true after an
 	// advance pass with nothing of the selected work in flight.
@@ -450,7 +452,7 @@ func (e *Engine) Loop(ctx context.Context, opts LoopOptions) error {
 	for {
 		// A caller's goal already met (e.g. its run settled while another
 		// process held the lock) ends the loop before it dispatches work.
-		if opts.Done != nil && opts.Done(ctx) && e.inflightCount() == 0 {
+		if e.goalMet(ctx, opts) {
 			e.foldFinished(ctx, opts)
 			return nil
 		}
@@ -470,8 +472,15 @@ func (e *Engine) Loop(ctx context.Context, opts LoopOptions) error {
 				e.Log.Error("start events", "err", err)
 			}
 		}
-		starts := e.awaitStarts(ctx, opts.EventsThrough, opts.Pipeline)
-		busy, err := e.advanceAll(ctx, opts.Only, opts.Pipeline, starts)
+		only, starts := opts.Only, map[int64]bool(nil)
+		if opts.EventsThrough != 0 {
+			var serr error
+			if starts, serr = e.awaitStarts(ctx, opts.EventsThrough, opts.Pipeline); serr != nil && ctx.Err() == nil {
+				e.Log.Error("select runs to launch", "err", serr)
+			}
+			only = starts // every other run was folded above
+		}
+		busy, err := e.advanceAll(ctx, only, opts.Pipeline, starts)
 		if err != nil && ctx.Err() == nil {
 			e.Log.Error("advance", "err", err)
 		}
@@ -494,7 +503,7 @@ func (e *Engine) Loop(ctx context.Context, opts LoopOptions) error {
 			}
 			lastSweep = time.Now()
 		}
-		if opts.Done != nil && err == nil && opts.Done(ctx) && e.inflightCount() == 0 {
+		if err == nil && e.goalMet(ctx, opts) {
 			e.foldFinished(ctx, opts)
 			return nil
 		}
@@ -575,28 +584,51 @@ func (e *Engine) inflightCount() int {
 	return len(e.inflight)
 }
 
-// awaitStarts is the set of runs that may launch stages while a caller
-// waits for event id of pipeline (nil: every run may). Once the event has a
-// run, that run alone; while it is queued, the pipeline's oldest running
-// run, whose end frees the next slot; otherwise none.
-func (e *Engine) awaitStarts(ctx context.Context, id int64, pipeline string) map[int64]bool {
-	if id == 0 {
-		return nil
+// goalMet reports whether the caller's Done holds with nothing in flight
+// and, in EventsThrough mode, no run of the drained events still running.
+func (e *Engine) goalMet(ctx context.Context, opts LoopOptions) bool {
+	if opts.Done == nil || !opts.Done(ctx) || e.inflightCount() != 0 {
+		return false
 	}
+	if opts.EventsThrough == 0 {
+		return true
+	}
+	starts, err := e.awaitStarts(ctx, opts.EventsThrough, opts.Pipeline)
+	return err == nil && len(starts) == 0
+}
+
+// awaitStarts is the set of running runs that may launch stages while a
+// caller drains pipeline's events through id: the runs of those events
+// (id and older), or, while the target is queued and none of them has a
+// run, the pipeline's oldest running run, whose end frees the next slot.
+// On a lookup error the set is empty (launch nothing) and the error is
+// returned.
+func (e *Engine) awaitStarts(ctx context.Context, id int64, pipeline string) (map[int64]bool, error) {
 	starts := map[int64]bool{}
 	ev, err := e.Store.GetEvent(ctx, id)
 	if err != nil {
-		return starts
+		return starts, err
 	}
-	switch ev.State {
-	case store.EventStarted:
-		starts[ev.RunID] = true
-	case store.EventQueued:
-		if ids, err := e.Store.ActiveRunIDs(ctx, pipeline); err == nil && len(ids) > 0 {
-			starts[ids[0]] = true
+	runs, err := e.Store.ActiveRuns(ctx)
+	if err != nil {
+		return starts, err
+	}
+	var oldest int64
+	for _, r := range runs {
+		if r.Pipeline != pipeline {
+			continue
+		}
+		if oldest == 0 {
+			oldest = r.ID // ActiveRuns is ordered by id
+		}
+		if r.EventID != 0 && r.EventID <= id {
+			starts[r.ID] = true
 		}
 	}
-	return starts
+	if ev.State == store.EventQueued && len(starts) == 0 && oldest != 0 {
+		starts[oldest] = true
+	}
+	return starts, nil
 }
 
 // advanceAll advances every selected running run; a run not in starts

@@ -355,6 +355,54 @@ func TestWaitingSettlesARunThatCanNoLongerProgress(t *testing.T) {
 	}
 }
 
+// A waiter that admits an older event alongside its own runs it to the end,
+// in order, even when its own run settles first; a newer event stays queued
+// (#55 review).
+func TestWaitingDrainsOlderEventsItAdmits(t *testing.T) {
+	h := newHarness(t, map[string][]string{"a": {"ok-later", "ok"}})
+	h.ex.release = make(chan struct{})
+	h.add("name: ev\nmax_running: 2\nevents: {max_queued: 10}\nstages:\n  - {id: a, cmd: x}\n  - {id: b, cmd: x, needs: [a]}\n", true)
+	var ids []int64
+	for range 3 {
+		res, err := h.trigger("", "x")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, res.Event.ID)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- h.eng.Loop(ctx, LoopOptions{Events: true, Pipeline: "ev", EventsThrough: ids[1], Done: h.eventSettled(ids[1])})
+	}()
+	for settled := h.eventSettled(ids[1]); !settled(ctx); time.Sleep(5 * time.Millisecond) {
+		select {
+		case err := <-done:
+			t.Fatalf("loop ended (%v) before the awaited run settled", err)
+		case <-ctx.Done():
+			t.Fatal("the awaited run never settled")
+		default:
+		}
+	}
+	close(h.ex.release) // the older event's stage a finishes only now
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range ids[:2] {
+		ev, err := h.eng.Store.GetEvent(ctx, id)
+		if err != nil || ev.State != store.EventStarted {
+			t.Fatalf("event %d %+v, %v; want started", id, ev, err)
+		}
+		if r, err := h.eng.Store.GetRun(ctx, ev.RunID); err != nil || r.State != store.RunSucceeded {
+			t.Errorf("event %d run %+v, %v; want succeeded, not stranded", id, r, err)
+		}
+	}
+	if ev, err := h.eng.Store.GetEvent(ctx, ids[2]); err != nil || ev.State != store.EventQueued {
+		t.Errorf("newer event %+v, %v; want queued", ev, err)
+	}
+}
+
 // awaitStart waits for the next stage start, failing (rather than hanging)
 // if the loop ends or ctx expires first.
 func (h *harness) awaitStart(ctx context.Context, done <-chan error, what string) {
