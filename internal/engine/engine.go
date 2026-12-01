@@ -420,12 +420,14 @@ type LoopOptions struct {
 	// pipeline.
 	Pipeline string
 	// EventsThrough, when non-zero, starts only events with an id up to
-	// it, and launches stages only for the work that event needs: until it
-	// has a run, the pipeline's oldest running run (the next slot to free);
-	// once it has one, only that run. Every other run of the pipeline is
-	// still advanced without launching anything, so stages already started
-	// fold and honour cancels; a caller waiting for one event neither
-	// starts nor waits for other work.
+	// it, and launches stages only for the work that event needs. Each pass
+	// first settles what needs no launch (cancels, finished attempts, runs
+	// that can no longer progress); then, until the event has a run, only
+	// the pipeline's oldest running run (the next slot to free) may launch,
+	// and once it has one, only that run. Every other run of the pipeline
+	// is still advanced without launching anything, so stages already
+	// started fold and honour cancels; a caller waiting for one event
+	// neither starts nor waits for other work.
 	EventsThrough int64
 	// Done, when set, ends the loop as soon as it reports true after an
 	// advance pass with nothing of the selected work in flight.
@@ -451,6 +453,12 @@ func (e *Engine) Loop(ctx context.Context, opts LoopOptions) error {
 		if opts.Done != nil && opts.Done(ctx) && e.inflightCount() == 0 {
 			e.foldFinished(ctx, opts)
 			return nil
+		}
+		if opts.EventsThrough != 0 {
+			// Settle what needs no launch first (cancels, finished
+			// attempts, runs that can no longer progress), so a slot that
+			// frees on its own is used before any predecessor is launched.
+			e.foldFinished(ctx, opts)
 		}
 		if opts.Schedule {
 			if err := e.schedule(ctx); err != nil && ctx.Err() == nil {
@@ -503,10 +511,11 @@ func (e *Engine) Loop(ctx context.Context, opts LoopOptions) error {
 	}
 }
 
-// foldFinished advances the selected runs once without launching anything,
-// so an attempt that finished since the last pass (e.g. a stage a cancel
-// just stopped) is folded by the loop that ran it, not left for another
-// process. Loop calls it before returning on Done.
+// foldFinished advances the selected runs once without launching anything:
+// finished attempts fold (e.g. a stage a cancel just stopped), cancels
+// apply, and a run with nothing running and nothing left that can run
+// settles. Loop calls it before returning on Done, and in EventsThrough
+// mode at the start of each pass.
 func (e *Engine) foldFinished(ctx context.Context, opts LoopOptions) {
 	if _, err := e.advanceAll(ctx, opts.Only, opts.Pipeline, map[int64]bool{}); err != nil && ctx.Err() == nil {
 		e.Log.Error("final advance", "err", err)

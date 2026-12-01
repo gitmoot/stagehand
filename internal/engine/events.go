@@ -179,7 +179,7 @@ func (e *Engine) startEvents(ctx context.Context, only string, yieldToSchedule b
 		}
 		// Slots first, against the registered limit: a full pipeline costs
 		// no spec parse or stage list on each poll.
-		limit := max(p.MaxRunning, 1)
+		limit := p.RunLimit()
 		running, scheduled, err := e.Store.RunSlots(ctx, p.Name)
 		if err != nil {
 			errs = append(errs, err)
@@ -230,10 +230,11 @@ func (e *Engine) startEvents(ctx context.Context, only string, yieldToSchedule b
 // scheduleCanFire reports whether the pipeline's schedule is due and may
 // start a run now, given its running runs and how many of them are
 // scheduled: schedules keep coalescing, so a schedule never starts a second
-// scheduled run while one is running, and it needs a free run slot.
+// scheduled run while one is running, and it needs a free run slot under
+// the registered cap (the one admission enforces).
 func scheduleCanFire(sp spec.Spec, p store.Pipeline, running, scheduled int, now time.Time) bool {
 	return sp.Schedule != nil && p.NextDueAt != nil && !now.Before(*p.NextDueAt) &&
-		running < sp.RunLimit() && scheduled == 0
+		running < p.RunLimit() && scheduled == 0
 }
 
 // applyRetention deletes the run directory and payload of every succeeded

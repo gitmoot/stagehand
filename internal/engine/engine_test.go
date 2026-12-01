@@ -29,6 +29,8 @@ type fakeExec struct {
 	cleanupFails int
 	// keepResource skips Release, as if confirming the cleanup failed.
 	keepResource bool
+	// release ends "fail-later" steps, which then fail.
+	release chan struct{}
 }
 
 func (f *fakeExec) Execute(ctx context.Context, job stage.Job) stage.Result {
@@ -67,6 +69,13 @@ func (f *fakeExec) Execute(ctx context.Context, job stage.Job) stage.Result {
 	case "hang":
 		<-ctx.Done()
 		return stage.Result{Outcome: stage.Failed, Summary: "stopped"}
+	case "fail-later":
+		select {
+		case <-f.release:
+		case <-ctx.Done():
+		}
+		code = 1
+		return stage.Result{Outcome: stage.Failed, ExitCode: &code, Summary: "boom"}
 	case "limit-short": // within the default usage_limit_wait (2m)
 		return stage.Result{Outcome: stage.Limited, Summary: "usage limit (retry after 1m0s): 429", RetryAfter: time.Minute}
 	case "limit-long":

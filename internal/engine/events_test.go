@@ -273,11 +273,11 @@ func TestWaitingKeepsHonouringCancelForStagesItStarted(t *testing.T) {
 	go func() {
 		done <- h.eng.Loop(ctx, LoopOptions{Events: true, Pipeline: "ev", EventsThrough: res.Event.ID, Done: h.eventSettled(res.Event.ID)})
 	}()
-	<-h.ex.started // the oldest run's stage, hanging
+	h.awaitStart(ctx, done, "the oldest run's stage")
 	if err := h.eng.Store.FinishRun(ctx, newer, store.RunFailed, "", "settled elsewhere", h.now); err != nil {
 		t.Fatal(err)
 	}
-	<-h.ex.started // the awaited run took the freed slot
+	h.awaitStart(ctx, done, "the awaited run's stage in the freed slot")
 	if err := h.eng.Cancel(ctx, oldest); err != nil {
 		t.Fatal(err)
 	}
@@ -286,6 +286,85 @@ func TestWaitingKeepsHonouringCancelForStagesItStarted(t *testing.T) {
 	}
 	if r, err := h.eng.Store.GetRun(ctx, oldest); err != nil || r.State != store.RunCancelled {
 		t.Errorf("oldest run %+v, %v; want cancelled", r, err)
+	}
+}
+
+// A cancel already requested frees its slot before the waiter decides what
+// to launch: the awaited event takes that slot and the other running run is
+// never started (#55 review).
+func TestWaitingUsesASlotAPendingCancelFrees(t *testing.T) {
+	h := newHarness(t, nil)
+	h.add("name: ev\nmax_running: 2\nevents: {max_queued: 10}\nstages:\n  - {id: a, cmd: x}\n", true)
+	oldest, newer := h.start("ev"), h.start("ev")
+	res, err := h.trigger("", "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := h.eng.Cancel(ctx, newer); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.eng.Loop(ctx, LoopOptions{Events: true, Pipeline: "ev", EventsThrough: res.Event.ID, Done: h.eventSettled(res.Event.ID)}); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := h.eng.Store.GetRun(ctx, newer); err != nil || r.State != store.RunCancelled {
+		t.Errorf("cancelled run %+v, %v; want cancelled", r, err)
+	}
+	if r, err := h.eng.Store.GetRun(ctx, oldest); err != nil || r.State != store.RunRunning {
+		t.Errorf("oldest run %+v, %v; want it never started", r, err)
+	}
+	if n := h.ex.callCount("a"); n != 1 {
+		t.Errorf("%d stage executions; want only the awaited run's", n)
+	}
+}
+
+// A run the waiter no longer launches for still settles once nothing in it
+// can run: its failed stage's dependents are skipped and its slot frees,
+// instead of the run staying running (#55 review).
+func TestWaitingSettlesARunThatCanNoLongerProgress(t *testing.T) {
+	h := newHarness(t, map[string][]string{"a": {"fail-later", "ok"}})
+	h.ex.started = make(chan string, 8)
+	h.ex.release = make(chan struct{})
+	h.add("name: ev\nmax_running: 2\nevents: {max_queued: 10}\nstages:\n  - {id: a, cmd: x}\n  - {id: b, cmd: x, needs: [a]}\n", true)
+	oldest, newer := h.start("ev"), h.start("ev")
+	res, err := h.trigger("", "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- h.eng.Loop(ctx, LoopOptions{Events: true, Pipeline: "ev", EventsThrough: res.Event.ID, Done: h.eventSettled(res.Event.ID)})
+	}()
+	h.awaitStart(ctx, done, "the oldest run's stage a")
+	if err := h.eng.Cancel(ctx, newer); err != nil {
+		t.Fatal(err)
+	}
+	h.awaitStart(ctx, done, "the awaited run's stage a in the freed slot")
+	close(h.ex.release) // the oldest run's a fails; its b can never run
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if r, err := h.eng.Store.GetRun(ctx, oldest); err != nil || r.State != store.RunFailed {
+		t.Errorf("oldest run %+v, %v; want failed, not left holding a slot", r, err)
+	}
+	if running, _, err := h.eng.Store.RunSlots(ctx, "ev"); err != nil || running != 0 {
+		t.Errorf("%d runs still running, %v; want 0", running, err)
+	}
+}
+
+// awaitStart waits for the next stage start, failing (rather than hanging)
+// if the loop ends or ctx expires first.
+func (h *harness) awaitStart(ctx context.Context, done <-chan error, what string) {
+	h.t.Helper()
+	select {
+	case <-h.ex.started:
+	case err := <-done:
+		h.t.Fatalf("loop ended (%v) before %s started", err, what)
+	case <-ctx.Done():
+		h.t.Fatalf("%s never started", what)
 	}
 }
 

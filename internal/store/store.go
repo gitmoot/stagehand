@@ -279,6 +279,10 @@ type Pipeline struct {
 	MaxRunning int
 }
 
+// RunLimit is the registered cap on running runs (at least 1), the value
+// admission enforces; prechecks use it so they agree with admission.
+func (p Pipeline) RunLimit() int { return max(p.MaxRunning, 1) }
+
 const pipelineCols = `name, spec_yaml, spec_hash, source_dir, enabled, next_due_at, created_at, updated_at, max_running`
 
 func scanPipeline(row interface{ Scan(...any) error }) (Pipeline, error) {
@@ -563,7 +567,7 @@ func checkRunSlot(ctx context.Context, tx *sql.Tx, pipeline, trigger string) err
 	}
 	limit = max(limit, 1)
 	var running, scheduled int
-	if err := tx.QueryRowContext(ctx, runSlotsQuery, pipeline, RunRunning).Scan(&running, &scheduled); err != nil {
+	if err := tx.QueryRowContext(ctx, runSlotsQuery, TriggerSchedule, pipeline, RunRunning).Scan(&running, &scheduled); err != nil {
 		return err
 	}
 	if running >= limit {
@@ -696,12 +700,12 @@ func (s *Store) ActiveRunIDs(ctx context.Context, pipeline string) ([]int64, err
 
 // runSlotsQuery counts a pipeline's running runs and its running scheduled
 // runs.
-const runSlotsQuery = `SELECT COUNT(*), COALESCE(SUM(trigger='schedule'), 0) FROM runs WHERE pipeline=? AND state=?`
+const runSlotsQuery = `SELECT COUNT(*), COALESCE(SUM(trigger=?), 0) FROM runs WHERE pipeline=? AND state=?`
 
 // RunSlots counts the pipeline's running runs, and how many of them a
 // schedule started.
 func (s *Store) RunSlots(ctx context.Context, pipeline string) (running, scheduled int, err error) {
-	err = s.db.QueryRowContext(ctx, runSlotsQuery, pipeline, RunRunning).Scan(&running, &scheduled)
+	err = s.db.QueryRowContext(ctx, runSlotsQuery, TriggerSchedule, pipeline, RunRunning).Scan(&running, &scheduled)
 	return running, scheduled, err
 }
 
