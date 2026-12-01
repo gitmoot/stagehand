@@ -160,7 +160,8 @@ func (e *Engine) Trigger(ctx context.Context, req EventRequest) (EventResult, er
 // with a free run slot: up to its max_running runs may be running at once.
 // A non-zero through starts only events up to that id, so a standalone
 // trigger --wait never takes on newer work it would then have to wait for.
-// It returns the runs it created.
+// With a non-zero through it returns the runs it created (a bounded drain
+// tracks them); otherwise it returns none.
 func (e *Engine) startEvents(ctx context.Context, only string, yieldToSchedule bool, through int64) ([]int64, error) {
 	pipelines, err := e.Store.ListPipelines(ctx)
 	if err != nil {
@@ -214,7 +215,9 @@ func (e *Engine) startEvents(ctx context.Context, only string, yieldToSchedule b
 				break
 			}
 			e.Log.Info("run created", "pipeline", p.Name, "run", id, "trigger", "event", "event", ev.ID, "key", ev.Key)
-			created = append(created, id)
+			if through != 0 {
+				created = append(created, id)
+			}
 			running++
 			if running >= limit {
 				break // no slot left; do not read the queue again

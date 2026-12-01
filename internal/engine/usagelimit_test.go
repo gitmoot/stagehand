@@ -320,7 +320,7 @@ func TestShortUsageLimitWaitsThenRetriesOnce(t *testing.T) {
 	}
 
 	h.now = until.Add(-time.Second)
-	busy, err := h.eng.advanceAll(ctx, nil, "", nil)
+	busy, err := h.eng.advanceAll(ctx, advanceScope{launch: true})
 	h.eng.wg.Wait()
 	if err != nil || !busy {
 		t.Fatalf("advance before the limit ends: busy=%v err=%v; the waiting run must stay busy", busy, err)

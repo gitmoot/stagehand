@@ -370,9 +370,11 @@ func TestWaitingDrainsOlderEventsItAdmits(t *testing.T) {
 		}
 		ids = append(ids, res.Event.ID)
 	}
-	h.ex.hold = func(job stage.Job) bool { // the older event's stage a
-		ev, err := h.eng.Store.GetEvent(context.Background(), ids[0])
-		return err == nil && job.RunID == ev.RunID && job.Stage.ID == "a"
+	h.ex.stepFor = func(job stage.Job) string { // gate the older event's stage a
+		if ev, err := h.eng.Store.GetEvent(context.Background(), ids[0]); err == nil && job.RunID == ev.RunID && job.Stage.ID == "a" {
+			return "ok-later"
+		}
+		return ""
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -441,6 +443,99 @@ func TestWaitingLeavesAResumedOlderEventAlone(t *testing.T) {
 	}
 	if n := h.ex.callCount("a"); n != 2 {
 		t.Errorf("%d stage executions; want the older event's first attempt and the awaited run's", n)
+	}
+}
+
+// A run the drain admitted stops being its work once it settles: resumed
+// while the waiter is still running its own event, it keeps its id but is
+// left to the dispatcher (#55 review).
+func TestWaitingLeavesARunResumedDuringTheDrain(t *testing.T) {
+	h := newHarness(t, nil)
+	h.ex.release = make(chan struct{})
+	h.add("name: ev\nmax_running: 2\nevents: {max_queued: 10}\nstages:\n  - {id: a, cmd: x}\n", true)
+	older, err := h.trigger("", "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := h.trigger("", "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	runOf := func(id int64) int64 {
+		ev, err := h.eng.Store.GetEvent(context.Background(), id)
+		if err != nil {
+			return 0
+		}
+		return ev.RunID
+	}
+	h.ex.stepFor = func(job stage.Job) string {
+		switch job.RunID {
+		case runOf(older.Event.ID):
+			return "fail"
+		case runOf(res.Event.ID):
+			return "ok-later" // still executing while the older run is resumed
+		}
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- h.eng.Loop(ctx, LoopOptions{Events: true, Pipeline: "ev", EventsThrough: res.Event.ID, Done: h.eventSettled(res.Event.ID)})
+	}()
+	resumed := false
+	for !resumed {
+		if r, err := h.eng.Store.GetRun(ctx, runOf(older.Event.ID)); err == nil && r.State == store.RunFailed {
+			if _, err := h.eng.Resume(ctx, r.ID, ""); err != nil {
+				t.Fatal(err)
+			}
+			resumed = true
+			continue
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("loop ended (%v) before the older run failed", err)
+		case <-ctx.Done():
+			t.Fatal("the older run never failed")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	close(h.ex.release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if r, err := h.eng.Store.GetRun(ctx, runOf(older.Event.ID)); err != nil || r.State != store.RunRunning {
+		t.Errorf("resumed run %+v, %v; want it left running for the dispatcher", r, err)
+	}
+	if n := h.ex.callCount("a"); n != 2 {
+		t.Errorf("%d stage executions; want the older run's first attempt and the awaited run's", n)
+	}
+}
+
+// A queued target that the run cap is not holding back (here the pipeline
+// was disabled, with a slot free) gives the waiter no reason to start other
+// work (#55 review).
+func TestWaitingStartsNothingWhenTheCapIsNotTheBlocker(t *testing.T) {
+	h := newHarness(t, nil)
+	h.add("name: ev\nmax_running: 2\nevents: {max_queued: 10}\nstages:\n  - {id: a, cmd: x}\n", true)
+	manual := h.start("ev")
+	res, err := h.trigger("", "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.eng.SetEnabled(context.Background(), "ev", false); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	if err := h.eng.Loop(ctx, LoopOptions{Events: true, Pipeline: "ev", EventsThrough: res.Event.ID, Done: h.eventSettled(res.Event.ID)}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("loop: %v; want it still waiting at the deadline", err)
+	}
+	if n := h.ex.callCount("a"); n != 0 {
+		t.Errorf("%d stage executions; want none: the manual run cannot unblock the event", n)
+	}
+	if r, err := h.eng.Store.GetRun(context.Background(), manual); err != nil || r.State != store.RunRunning {
+		t.Errorf("manual run %+v, %v; want it untouched", r, err)
 	}
 }
 
@@ -720,7 +815,7 @@ func TestPayloadDeletedAtTheMomentTheRunSucceeds(t *testing.T) {
 	}
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		busy, err := h.eng.advanceAll(ctx, nil, "", nil)
+		busy, err := h.eng.advanceAll(ctx, advanceScope{launch: true})
 		if err != nil {
 			t.Fatal(err)
 		}

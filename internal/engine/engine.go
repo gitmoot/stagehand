@@ -419,18 +419,20 @@ type LoopOptions struct {
 	// Pipeline, when set, limits event starts and advancing to this one
 	// pipeline.
 	Pipeline string
-	// EventsThrough, when non-zero, drains the pipeline's events in order
-	// through that id and no further. Each pass first settles what needs no
+	// EventsThrough, when non-zero, drains Pipeline's events in order
+	// through that id and no further (it needs Pipeline and Events, and
+	// excludes Schedule and Only). Each pass first settles what needs no
 	// launch (cancels, finished attempts, runs that can no longer
 	// progress), then starts events up to the id, then launches stages only
-	// for the runs this drain owns: those it admitted and the target's run;
-	// while none is running and the target is still queued, the pipeline's
-	// oldest running run (the next slot to free) may launch instead. Other
-	// runs, including a separately queued resume of an older event, are
+	// for the runs this drain owns (see drain): those it admitted and the
+	// target's run, each until that execution settles. While none is
+	// running, the target is still queued and the run cap is what holds it
+	// back, the pipeline's oldest running run (the next slot to free) may
+	// launch instead. Other runs, including a resume of an older event, are
 	// only folded, so their started stages still fold and honour cancels.
 	// Done is honoured only once no owned run is running: a caller waiting
 	// for one event neither takes on newer work nor strands older events
-	// it admitted. It excludes Only.
+	// it admitted.
 	EventsThrough int64
 	// Done, when set, ends the loop as soon as it reports true after an
 	// advance pass with nothing of the selected work in flight.
@@ -445,29 +447,30 @@ type LoopOptions struct {
 // CleanupInterval. When ctx ends, running stages are stopped and their runs
 // parked as interrupted.
 func (e *Engine) Loop(ctx context.Context, opts LoopOptions) error {
-	if opts.EventsThrough != 0 && opts.Only != nil {
-		return errors.New("loop: EventsThrough and Only exclude each other")
+	var d *drain
+	if opts.EventsThrough != 0 {
+		if opts.Pipeline == "" || !opts.Events || opts.Schedule || opts.Only != nil {
+			return errors.New("loop: EventsThrough needs Pipeline and Events, and excludes Schedule and Only")
+		}
+		d = newDrain(opts.EventsThrough, opts.Pipeline)
 	}
 	poll := e.Poll
 	if poll <= 0 {
 		poll = DefaultPoll
 	}
 	lastSweep := time.Now()
-	// drained holds the runs this loop's drain owns (EventsThrough): the
-	// runs it admitted for events up to the target, and the target's run.
-	drained := map[int64]bool{}
 	for {
 		// A caller's goal already met (e.g. its run settled while another
 		// process held the lock) ends the loop before it dispatches work.
-		if e.goalMet(ctx, opts, drained) {
-			e.foldFinished(ctx, opts)
+		if e.goalMet(ctx, opts, d) {
+			e.foldFinished(ctx, opts, d)
 			return nil
 		}
-		if opts.EventsThrough != 0 {
+		if d != nil {
 			// Settle what needs no launch first (cancels, finished
 			// attempts, runs that can no longer progress), so a slot that
 			// frees on its own is used before any predecessor is launched.
-			e.foldFinished(ctx, opts)
+			e.foldFinished(ctx, opts, d)
 		}
 		if opts.Schedule {
 			if err := e.schedule(ctx); err != nil && ctx.Err() == nil {
@@ -479,21 +482,20 @@ func (e *Engine) Loop(ctx context.Context, opts LoopOptions) error {
 			if err != nil && ctx.Err() == nil {
 				e.Log.Error("start events", "err", err)
 			}
-			if opts.EventsThrough != 0 {
-				for _, id := range created {
-					drained[id] = true
-				}
+			if d != nil {
+				d.admit(created)
 			}
 		}
-		only, starts := opts.Only, map[int64]bool(nil)
+		scope := advanceScope{only: opts.Only, pipeline: opts.Pipeline, launch: true}
 		var serr error
-		if opts.EventsThrough != 0 {
-			if starts, serr = e.awaitStarts(ctx, opts.EventsThrough, opts.Pipeline, drained); serr != nil && ctx.Err() == nil {
+		if d != nil {
+			// Every other run was folded above; launch only for these.
+			if scope.only, serr = e.launchSet(ctx, d); serr != nil && ctx.Err() == nil {
 				e.Log.Error("select runs to launch", "err", serr)
 			}
-			only = starts // every other run was folded above
+			scope.settled = d.settled
 		}
-		busy, err := e.advanceAll(ctx, only, opts.Pipeline, starts)
+		busy, err := e.advanceAll(ctx, scope)
 		if err != nil && ctx.Err() == nil {
 			e.Log.Error("advance", "err", err)
 		}
@@ -518,8 +520,8 @@ func (e *Engine) Loop(ctx context.Context, opts LoopOptions) error {
 			}
 			lastSweep = time.Now()
 		}
-		if err == nil && e.goalMet(ctx, opts, drained) {
-			e.foldFinished(ctx, opts)
+		if err == nil && e.goalMet(ctx, opts, d) {
+			e.foldFinished(ctx, opts, d)
 			return nil
 		}
 		if opts.UntilIdle && !busy && err == nil {
@@ -535,13 +537,48 @@ func (e *Engine) Loop(ctx context.Context, opts LoopOptions) error {
 	}
 }
 
+// drain is what a standalone trigger --wait owns (LoopOptions.EventsThrough):
+// the runs it admitted for events up to its target, and the target's run,
+// each only until that execution settles. A run keeps its id when resumed,
+// so ownership is retired at settlement rather than kept by id: a later
+// resume of a run the drain finished is not the drain's work.
+type drain struct {
+	event    int64
+	pipeline string
+	owned    map[int64]bool
+	retired  map[int64]bool
+}
+
+func newDrain(event int64, pipeline string) *drain {
+	return &drain{event: event, pipeline: pipeline, owned: map[int64]bool{}, retired: map[int64]bool{}}
+}
+
+func (d *drain) admit(ids []int64) {
+	for _, id := range ids {
+		if !d.retired[id] {
+			d.owned[id] = true
+		}
+	}
+}
+
+func (d *drain) settled(id int64) {
+	if d.owned[id] {
+		delete(d.owned, id)
+		d.retired[id] = true
+	}
+}
+
 // foldFinished advances the selected runs once without launching anything:
 // finished attempts fold (e.g. a stage a cancel just stopped), cancels
 // apply, and a run with nothing running and nothing left that can run
 // settles. Loop calls it before returning on Done, and in EventsThrough
 // mode at the start of each pass.
-func (e *Engine) foldFinished(ctx context.Context, opts LoopOptions) {
-	if _, err := e.advanceAll(ctx, opts.Only, opts.Pipeline, map[int64]bool{}); err != nil && ctx.Err() == nil {
+func (e *Engine) foldFinished(ctx context.Context, opts LoopOptions, d *drain) {
+	scope := advanceScope{only: opts.Only, pipeline: opts.Pipeline}
+	if d != nil {
+		scope.settled = d.settled
+	}
+	if _, err := e.advanceAll(ctx, scope); err != nil && ctx.Err() == nil {
 		e.Log.Error("final advance", "err", err)
 	}
 }
@@ -559,7 +596,7 @@ func (e *Engine) stopAll(only map[int64]bool) {
 	e.wg.Wait()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if _, err := e.advanceAll(ctx, only, "", nil); err != nil {
+	if _, err := e.advanceAll(ctx, advanceScope{only: only}); err != nil {
 		e.Log.Error("final advance", "err", err)
 	}
 }
@@ -600,66 +637,85 @@ func (e *Engine) inflightCount() int {
 }
 
 // goalMet reports whether the caller's Done holds with nothing in flight
-// and, in EventsThrough mode, no run the drain owns still running.
-func (e *Engine) goalMet(ctx context.Context, opts LoopOptions, drained map[int64]bool) bool {
+// and, with a drain, no run the drain owns still running.
+func (e *Engine) goalMet(ctx context.Context, opts LoopOptions, d *drain) bool {
 	if opts.Done == nil || !opts.Done(ctx) || e.inflightCount() != 0 {
 		return false
 	}
-	if opts.EventsThrough == 0 {
+	if d == nil {
 		return true
 	}
-	starts, err := e.awaitStarts(ctx, opts.EventsThrough, opts.Pipeline, drained)
+	starts, err := e.launchSet(ctx, d)
 	return err == nil && len(starts) == 0
 }
 
-// awaitStarts is the set of running runs that may launch stages while a
-// caller drains pipeline's events through id: the runs the drain owns
-// (drained, to which it adds the target's run once it has one), or, while
-// the target is queued and none of them is running, the pipeline's oldest
-// running run, whose end frees the next slot. Runs the drain did not admit,
-// such as a separately queued resume of an older event, are not its own.
-// On a lookup error the set is empty (launch nothing) and the error is
-// returned.
-func (e *Engine) awaitStarts(ctx context.Context, id int64, pipeline string, drained map[int64]bool) (map[int64]bool, error) {
+// launchSet is the set of running runs that may launch stages in this pass
+// of drain d: the runs it owns (the target's run joins once it has one,
+// unless that execution already settled), or, when none is running, the
+// target is still queued and the pipeline is enabled and at its run cap,
+// the pipeline's oldest running run, whose end frees the next slot. On a
+// lookup error the set is empty (launch nothing) and the error is returned.
+func (e *Engine) launchSet(ctx context.Context, d *drain) (map[int64]bool, error) {
 	starts := map[int64]bool{}
-	ev, err := e.Store.GetEvent(ctx, id)
+	ev, err := e.Store.GetEvent(ctx, d.event)
 	if err != nil {
 		return starts, err
 	}
 	if ev.State == store.EventStarted {
-		drained[ev.RunID] = true
+		d.admit([]int64{ev.RunID})
 	}
-	running, err := e.Store.ActiveRunIDs(ctx, pipeline) // oldest first
+	running, err := e.Store.ActiveRunIDs(ctx, d.pipeline) // oldest first
 	if err != nil {
 		return starts, err
 	}
 	for _, r := range running {
-		if drained[r] {
+		if d.owned[r] {
 			starts[r] = true
 		}
 	}
-	if ev.State == store.EventQueued && len(starts) == 0 && len(running) > 0 {
+	if ev.State != store.EventQueued || len(starts) > 0 || len(running) == 0 {
+		return starts, nil
+	}
+	// Launch another run only when the run cap is what holds the target
+	// back: a disabled pipeline or a free slot is not unblocked by it.
+	p, err := e.Store.GetPipeline(ctx, d.pipeline)
+	if err != nil {
+		return starts, err
+	}
+	if p.Enabled && len(running) >= p.RunLimit() {
 		starts[running[0]] = true
 	}
 	return starts, nil
 }
 
-// advanceAll advances every selected running run; a run not in starts
-// (when starts is non-nil) is advanced without launching stages. busy
-// reports whether any selected run is still running afterwards.
-func (e *Engine) advanceAll(ctx context.Context, only map[int64]bool, pipeline string, starts map[int64]bool) (busy bool, err error) {
+// advanceScope selects the runs advanceAll advances and how.
+type advanceScope struct {
+	only     map[int64]bool // nil: every running run
+	pipeline string         // "": every pipeline
+	// launch lets the runs start ready stages; otherwise they only fold
+	// finished attempts, honour cancels and settle.
+	launch bool
+	// settled, if set, is told each run the pass settled.
+	settled func(runID int64)
+}
+
+// advanceAll advances every running run in scope. busy reports whether any
+// of them is still running afterwards.
+func (e *Engine) advanceAll(ctx context.Context, scope advanceScope) (busy bool, err error) {
 	runs, err := e.Store.ActiveRuns(ctx)
 	if err != nil {
 		return e.inflightCount() > 0, err
 	}
 	var errs []error
 	for _, r := range runs {
-		if (only != nil && !only[r.ID]) || (pipeline != "" && r.Pipeline != pipeline) {
+		if (scope.only != nil && !scope.only[r.ID]) || (scope.pipeline != "" && r.Pipeline != scope.pipeline) {
 			continue
 		}
-		running, err := e.advance(ctx, r, starts == nil || starts[r.ID])
+		running, err := e.advance(ctx, r, scope.launch)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("run %d: %w", r.ID, err))
+		} else if !running && scope.settled != nil {
+			scope.settled(r.ID)
 		}
 		busy = busy || running
 	}
