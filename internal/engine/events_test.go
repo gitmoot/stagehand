@@ -512,6 +512,75 @@ func TestWaitingLeavesARunResumedDuringTheDrain(t *testing.T) {
 	}
 }
 
+// The awaited run stays the waiter's work when it is resumed during the
+// drain: the resume runs, and the waiter returns once it and the older run
+// it admitted have ended, instead of waiting on a run nobody executes (#55
+// review).
+func TestWaitingRunsTheAwaitedRunWhenItIsResumed(t *testing.T) {
+	h := newHarness(t, nil)
+	h.ex.release = make(chan struct{})
+	h.add("name: ev\nmax_running: 2\nevents: {max_queued: 10}\nstages:\n  - {id: a, cmd: x}\n", true)
+	older, err := h.trigger("", "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := h.trigger("", "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	runOf := func(id int64) int64 {
+		ev, err := h.eng.Store.GetEvent(context.Background(), id)
+		if err != nil {
+			return 0
+		}
+		return ev.RunID
+	}
+	var targetCalls int
+	h.ex.stepFor = func(job stage.Job) string {
+		switch job.RunID {
+		case runOf(older.Event.ID):
+			return "ok-later" // still running while the target is resumed
+		case runOf(res.Event.ID):
+			targetCalls++
+			if targetCalls == 1 {
+				return "fail"
+			}
+		}
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- h.eng.Loop(ctx, LoopOptions{Events: true, Pipeline: "ev", EventsThrough: res.Event.ID, Done: h.eventSettled(res.Event.ID)})
+	}()
+	for resumed := false; !resumed; {
+		if r, err := h.eng.Store.GetRun(ctx, runOf(res.Event.ID)); err == nil && r.State == store.RunFailed {
+			if _, err := h.eng.Resume(ctx, r.ID, ""); err != nil {
+				t.Fatal(err)
+			}
+			resumed = true
+			continue
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("loop ended (%v) before the target failed", err)
+		case <-ctx.Done():
+			t.Fatal("the target never failed")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	close(h.ex.release)
+	if err := <-done; err != nil {
+		t.Fatalf("loop: %v; want it to run the resumed target and return", err)
+	}
+	for _, id := range []int64{older.Event.ID, res.Event.ID} {
+		if r, err := h.eng.Store.GetRun(ctx, runOf(id)); err != nil || r.State != store.RunSucceeded {
+			t.Errorf("event %d run %+v, %v; want succeeded", id, r, err)
+		}
+	}
+}
+
 // A queued target that the run cap is not holding back (here the pipeline
 // was disabled, with a slot free) gives the waiter no reason to start other
 // work (#55 review).

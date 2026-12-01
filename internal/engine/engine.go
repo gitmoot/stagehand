@@ -424,8 +424,9 @@ type LoopOptions struct {
 	// excludes Schedule and Only). Each pass first settles what needs no
 	// launch (cancels, finished attempts, runs that can no longer
 	// progress), then starts events up to the id, then launches stages only
-	// for the runs this drain owns (see drain): those it admitted and the
-	// target's run, each until that execution settles. While none is
+	// for the runs this drain owns (see drain): those it admitted, each
+	// until that execution settles, and the target's run (even if resumed,
+	// since that is what the caller waits for). While none is
 	// running, the target is still queued and the run cap is what holds it
 	// back, the pipeline's oldest running run (the next slot to free) may
 	// launch instead. Other runs, including a resume of an older event, are
@@ -538,35 +539,29 @@ func (e *Engine) Loop(ctx context.Context, opts LoopOptions) error {
 }
 
 // drain is what a standalone trigger --wait owns (LoopOptions.EventsThrough):
-// the runs it admitted for events up to its target, and the target's run,
-// each only until that execution settles. A run keeps its id when resumed,
-// so ownership is retired at settlement rather than kept by id: a later
-// resume of a run the drain finished is not the drain's work.
+// the runs it admitted for events older than its target, each only until
+// that execution settles, and the target's run. A run keeps its id when
+// resumed and startEvents only ever returns new runs, so dropping an older
+// run at settlement is enough to leave a later resume of it to the
+// dispatcher. The target's run is the caller's awaited work, resumed or
+// not, so it stays owned: the waiter reports how that run ends.
 type drain struct {
 	event    int64
 	pipeline string
 	owned    map[int64]bool
-	retired  map[int64]bool
 }
 
 func newDrain(event int64, pipeline string) *drain {
-	return &drain{event: event, pipeline: pipeline, owned: map[int64]bool{}, retired: map[int64]bool{}}
+	return &drain{event: event, pipeline: pipeline, owned: map[int64]bool{}}
 }
 
 func (d *drain) admit(ids []int64) {
 	for _, id := range ids {
-		if !d.retired[id] {
-			d.owned[id] = true
-		}
+		d.owned[id] = true
 	}
 }
 
-func (d *drain) settled(id int64) {
-	if d.owned[id] {
-		delete(d.owned, id)
-		d.retired[id] = true
-	}
-}
+func (d *drain) settled(id int64) { delete(d.owned, id) }
 
 // foldFinished advances the selected runs once without launching anything:
 // finished attempts fold (e.g. a stage a cancel just stopped), cancels
@@ -650,26 +645,27 @@ func (e *Engine) goalMet(ctx context.Context, opts LoopOptions, d *drain) bool {
 }
 
 // launchSet is the set of running runs that may launch stages in this pass
-// of drain d: the runs it owns (the target's run joins once it has one,
-// unless that execution already settled), or, when none is running, the
-// target is still queued and the pipeline is enabled and at its run cap,
-// the pipeline's oldest running run, whose end frees the next slot. On a
-// lookup error the set is empty (launch nothing) and the error is returned.
+// of drain d: the runs it owns and the target's run once it has one, or,
+// when none is running, the target is still queued and the pipeline is
+// enabled and at its run cap, the pipeline's oldest running run, whose end
+// frees the next slot. On a lookup error the set is empty (launch nothing)
+// and the error is returned.
 func (e *Engine) launchSet(ctx context.Context, d *drain) (map[int64]bool, error) {
 	starts := map[int64]bool{}
 	ev, err := e.Store.GetEvent(ctx, d.event)
 	if err != nil {
 		return starts, err
 	}
+	var target int64
 	if ev.State == store.EventStarted {
-		d.admit([]int64{ev.RunID})
+		target = ev.RunID
 	}
 	running, err := e.Store.ActiveRunIDs(ctx, d.pipeline) // oldest first
 	if err != nil {
 		return starts, err
 	}
 	for _, r := range running {
-		if d.owned[r] {
+		if d.owned[r] || r == target {
 			starts[r] = true
 		}
 	}
