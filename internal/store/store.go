@@ -190,9 +190,10 @@ var migrations = []string{
 	CREATE INDEX runs_limited ON runs(pipeline, limited_until);`,
 	// 5: several running runs of one pipeline (#55). The one-running-run
 	// unique index goes; run creation and resume check the pipeline's
-	// max_running inside their transaction instead.
+	// max_running, stored beside its spec, inside their transaction instead.
 	`DROP INDEX runs_one_active;
-	CREATE INDEX runs_active ON runs(pipeline, state);`,
+	CREATE INDEX runs_active ON runs(pipeline, state);
+	ALTER TABLE pipelines ADD COLUMN max_running INTEGER NOT NULL DEFAULT 1;`,
 }
 
 func (s *Store) migrate(ctx context.Context) error {
@@ -269,15 +270,18 @@ type Pipeline struct {
 	NextDueAt *time.Time
 	CreatedAt time.Time
 	UpdatedAt time.Time
+	// MaxRunning is the spec's max_running, stored so run admission reads
+	// the current limit inside its own transaction (#55).
+	MaxRunning int
 }
 
-const pipelineCols = `name, spec_yaml, spec_hash, source_dir, enabled, next_due_at, created_at, updated_at`
+const pipelineCols = `name, spec_yaml, spec_hash, source_dir, enabled, next_due_at, created_at, updated_at, max_running`
 
 func scanPipeline(row interface{ Scan(...any) error }) (Pipeline, error) {
 	var p Pipeline
 	var next sql.NullString
 	var created, updated string
-	if err := row.Scan(&p.Name, &p.SpecYAML, &p.SpecHash, &p.SourceDir, &p.Enabled, &next, &created, &updated); err != nil {
+	if err := row.Scan(&p.Name, &p.SpecYAML, &p.SpecHash, &p.SourceDir, &p.Enabled, &next, &created, &updated, &p.MaxRunning); err != nil {
 		return Pipeline{}, err
 	}
 	var err error
@@ -296,8 +300,8 @@ func scanPipeline(row interface{ Scan(...any) error }) (Pipeline, error) {
 // InsertPipeline registers a new pipeline. It fails with ErrExists if the
 // name is taken.
 func (s *Store) InsertPipeline(ctx context.Context, p Pipeline) error {
-	_, err := s.db.ExecContext(ctx, `INSERT INTO pipelines (`+pipelineCols+`) VALUES (?,?,?,?,?,?,?,?)`,
-		p.Name, p.SpecYAML, p.SpecHash, p.SourceDir, p.Enabled, fmtTimePtr(p.NextDueAt), fmtTime(p.CreatedAt), fmtTime(p.UpdatedAt))
+	_, err := s.db.ExecContext(ctx, `INSERT INTO pipelines (`+pipelineCols+`) VALUES (?,?,?,?,?,?,?,?,?)`,
+		p.Name, p.SpecYAML, p.SpecHash, p.SourceDir, p.Enabled, fmtTimePtr(p.NextDueAt), fmtTime(p.CreatedAt), fmtTime(p.UpdatedAt), max(p.MaxRunning, 1))
 	if err != nil && strings.Contains(err.Error(), "UNIQUE constraint failed") {
 		return fmt.Errorf("pipeline %q %w", p.Name, ErrExists)
 	}
@@ -306,8 +310,8 @@ func (s *Store) InsertPipeline(ctx context.Context, p Pipeline) error {
 
 // UpdatePipeline rewrites every mutable column of an existing pipeline.
 func (s *Store) UpdatePipeline(ctx context.Context, p Pipeline) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE pipelines SET spec_yaml=?, spec_hash=?, source_dir=?, enabled=?, next_due_at=?, updated_at=? WHERE name=?`,
-		p.SpecYAML, p.SpecHash, p.SourceDir, p.Enabled, fmtTimePtr(p.NextDueAt), fmtTime(p.UpdatedAt), p.Name)
+	res, err := s.db.ExecContext(ctx, `UPDATE pipelines SET spec_yaml=?, spec_hash=?, source_dir=?, enabled=?, next_due_at=?, updated_at=?, max_running=? WHERE name=?`,
+		p.SpecYAML, p.SpecHash, p.SourceDir, p.Enabled, fmtTimePtr(p.NextDueAt), fmtTime(p.UpdatedAt), max(p.MaxRunning, 1), p.Name)
 	return expectOne(res, err, "pipeline "+p.Name)
 }
 
@@ -448,14 +452,16 @@ func scanRun(row interface{ Scan(...any) error }) (Run, error) {
 }
 
 // CreateRun inserts a running run and one pending row per stage, atomically.
-// It fails with ErrActiveRun if the pipeline already has limit running runs.
-func (s *Store) CreateRun(ctx context.Context, r Run, stageIDs []string, limit int) (int64, error) {
+// It fails with ErrActiveRun if the pipeline has no free run slot (see
+// checkRunSlot). A non-nil nextDue moves the pipeline's next due time in the
+// same transaction, so a scheduled slot is consumed only by a run it starts.
+func (s *Store) CreateRun(ctx context.Context, r Run, stageIDs []string, nextDue *time.Time) (int64, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
 	defer tx.Rollback()
-	if err := checkRunSlot(ctx, tx, r.Pipeline, limit); err != nil {
+	if err := checkRunSlot(ctx, tx, r.Pipeline, r.Trigger); err != nil {
 		return 0, err
 	}
 	res, err := tx.ExecContext(ctx, `INSERT INTO runs (pipeline, trigger, spec_yaml, spec_hash, source_dir, state, created_at) VALUES (?,?,?,?,?,?,?)`,
@@ -472,22 +478,36 @@ func (s *Store) CreateRun(ctx context.Context, r Run, stageIDs []string, limit i
 			return 0, err
 		}
 	}
+	if nextDue != nil {
+		upd, err := tx.ExecContext(ctx, `UPDATE pipelines SET next_due_at=? WHERE name=?`, fmtTime(*nextDue), r.Pipeline)
+		if err := expectOne(upd, err, "pipeline "+r.Pipeline); err != nil {
+			return 0, err
+		}
+	}
 	return id, tx.Commit()
 }
 
-// checkRunSlot fails with ErrActiveRun when the pipeline already has limit
-// (at least 1) running runs. Transactions take the write lock at BEGIN
-// (_txlock=immediate), so the count cannot change before the caller's write.
-func checkRunSlot(ctx context.Context, tx *sql.Tx, pipeline string, limit int) error {
-	if limit < 1 {
-		limit = 1
+// checkRunSlot fails with ErrActiveRun when the pipeline already has its
+// max_running running runs, or when a scheduled run would join another
+// running scheduled run (schedules coalesce). The limit is read here, in the
+// caller's transaction, so a replaced spec applies at once; a run whose
+// pipeline is gone gets one slot. Transactions take the write lock at BEGIN
+// (_txlock=immediate), so nothing changes before the caller's write.
+func checkRunSlot(ctx context.Context, tx *sql.Tx, pipeline, trigger string) error {
+	limit := 1
+	if err := tx.QueryRowContext(ctx, `SELECT max_running FROM pipelines WHERE name=?`, pipeline).Scan(&limit); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
 	}
-	var running int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE pipeline=? AND state=?`, pipeline, RunRunning).Scan(&running); err != nil {
+	limit = max(limit, 1)
+	var running, scheduled int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(trigger='schedule'), 0) FROM runs WHERE pipeline=? AND state=?`, pipeline, RunRunning).Scan(&running, &scheduled); err != nil {
 		return err
 	}
 	if running >= limit {
 		return fmt.Errorf("pipeline %q (%d running, max_running %d): %w", pipeline, running, limit, ErrActiveRun)
+	}
+	if trigger == "schedule" && scheduled > 0 {
+		return fmt.Errorf("pipeline %q already has a running scheduled run: %w", pipeline, ErrActiveRun)
 	}
 	return nil
 }
@@ -583,22 +603,31 @@ func (s *Store) LastRun(ctx context.Context, pipeline string) (*Run, error) {
 
 // HasActiveRun reports whether the pipeline has a running run.
 func (s *Store) HasActiveRun(ctx context.Context, pipeline string) (bool, error) {
-	ids, err := s.ActiveRunIDs(ctx, pipeline)
-	return len(ids) > 0, err
+	var one int
+	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM runs WHERE pipeline=? AND state=? LIMIT 1`, pipeline, RunRunning).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // ActiveRunIDs are the ids of the pipeline's running runs, oldest first. A
 // resumed run keeps its id, so the order is not start order.
 func (s *Store) ActiveRunIDs(ctx context.Context, pipeline string) ([]int64, error) {
-	runs, err := s.ActivePipelineRuns(ctx, pipeline)
+	rows, err := s.db.QueryContext(ctx, `SELECT id FROM runs WHERE pipeline=? AND state=? ORDER BY id`, pipeline, RunRunning)
 	if err != nil {
 		return nil, err
 	}
-	ids := make([]int64, len(runs))
-	for i, r := range runs {
-		ids[i] = r.ID
+	defer rows.Close()
+	ids := []int64{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
 	}
-	return ids, nil
+	return ids, rows.Err()
 }
 
 // ActivePipelineRuns returns the pipeline's running runs, oldest first.
@@ -644,17 +673,17 @@ func (s *Store) RequestCancel(ctx context.Context, id int64) error {
 }
 
 // ResumeRun moves a parked run back to running and resets the given stages to
-// pending, in one transaction. It fails with ErrActiveRun if the pipeline
-// already has limit running runs.
-func (s *Store) ResumeRun(ctx context.Context, id int64, reset []string, limit int) error {
+// pending, in one transaction. It fails with ErrActiveRun if the pipeline has
+// no free run slot (see checkRunSlot).
+func (s *Store) ResumeRun(ctx context.Context, id int64, reset []string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	var pipeline, state string
+	var pipeline, trigger, state string
 	var deleted sql.NullString
-	if err := tx.QueryRowContext(ctx, `SELECT pipeline, state, files_deleted_at FROM runs WHERE id=?`, id).Scan(&pipeline, &state, &deleted); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT pipeline, trigger, state, files_deleted_at FROM runs WHERE id=?`, id).Scan(&pipeline, &trigger, &state, &deleted); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("run %d %w", id, ErrNotFound)
 		}
@@ -670,7 +699,7 @@ func (s *Store) ResumeRun(ctx context.Context, id int64, reset []string, limit i
 	if deleted.Valid {
 		return fmt.Errorf("run %d cannot be resumed: its files and payload were deleted at %s", id, deleted.String)
 	}
-	if err := checkRunSlot(ctx, tx, pipeline, limit); err != nil {
+	if err := checkRunSlot(ctx, tx, pipeline, trigger); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE runs SET state=?, halt_stage='', halt_reason='', cancel_requested=0, finished_at=NULL WHERE id=?`, RunRunning, id); err != nil {

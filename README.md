@@ -185,9 +185,10 @@ agent:
   refuses a VM beyond that, and the stage fails. Agent stages that become ready while every slot
   is taken wait as `pending` and start when one frees; their time limit starts only then.
   This limit is shared with `max_running`: three runs of a pipeline with `max_running: 3` run
-  their agent stages three at a time only if `max_parallel` is at least 3 and the sandboxd
-  instance was started with `-max-vms 3` or more (and the model gateway behind it can take three
-  sessions); otherwise the extra stages wait their turn.
+  their agent stages three at a time only if `max_parallel` is at least 3, which in turn needs the
+  sandboxd instance started with `-max-vms 3` or more (and a model gateway behind it that can take
+  three sessions). With a lower `max_parallel`, the extra stages wait here for a slot; a
+  `max_parallel` above `-max-vms` does not queue but makes sandboxd refuse the VM, failing the stage.
 - **One gateway, many attempts:** an instance has a single host port, and every VM of it reaches
   that port. The runner listens there while any agent stage runs, and gives each attempt its own
   random token. A call is forwarded only while its attempt runs, so one attempt cannot use
@@ -543,7 +544,9 @@ WantedBy=multi-user.target
 To roll back, do the same with the previous binary. The database only gets new migrations: an older
 binary refuses a newer schema rather than misreading it (`database schema version N is newer than
 this binary supports`). Rolling back across a schema change therefore needs the database file
-backed up before the upgrade.
+backed up before the upgrade. Restoring that backup is the supported rollback: an older binary also
+rejects specs and run snapshots that use a key it does not know (such as `max_running`), so a
+schema-only downgrade is not enough once a pipeline uses a new key.
 
 The sandbox tunnel (`deploy/stagehand-hetzner2-tunnel.service`) reconnects on its own after a
 network drop. Before each connection, `stagehand tunnel-clear-stale` ends a session on the far side

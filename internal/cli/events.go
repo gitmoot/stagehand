@@ -98,10 +98,12 @@ func (a *app) drainEvent(ctx context.Context, pipeline string, id int64) (int64,
 		if err == nil {
 			// Loop checks Done before dispatching anything, so if the run
 			// settled while another process held the lock, nothing newer is
-			// started here.
+			// started here. EventsThrough keeps it from starting events newer
+			// than this one in free slots (max_running > 1) and then waiting
+			// for them; the dispatcher runs those.
 			rerr := a.engine.Recover(ctx)
 			if rerr == nil {
-				rerr = a.engine.Loop(ctx, engine.LoopOptions{Events: true, Pipeline: pipeline, Done: settled, UntilIdle: true})
+				rerr = a.engine.Loop(ctx, engine.LoopOptions{Events: true, Pipeline: pipeline, EventsThrough: id, Done: settled, UntilIdle: true})
 			}
 			lock.Release()
 			if rerr != nil {

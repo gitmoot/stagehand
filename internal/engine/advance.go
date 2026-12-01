@@ -564,11 +564,9 @@ func (e *Engine) schedule(ctx context.Context) error {
 			}
 			continue
 		}
-		if _, err := e.createRun(ctx, p, sp, "schedule"); err != nil && !errors.Is(err, store.ErrActiveRun) {
-			errs = append(errs, err)
-			continue
-		}
-		if err := e.Store.SetNextDue(ctx, p.Name, &next); err != nil {
+		// The due time moves only with the run it starts: losing the slot
+		// to another start leaves the schedule due for the next pass.
+		if _, err := e.createRun(ctx, p, sp, "schedule", &next); err != nil && !errors.Is(err, store.ErrActiveRun) {
 			errs = append(errs, err)
 		}
 	}

@@ -158,7 +158,9 @@ func (e *Engine) Trigger(ctx context.Context, req EventRequest) (EventResult, er
 
 // startEvents starts queued events, oldest first, for every enabled pipeline
 // with a free run slot: up to its max_running runs may be running at once.
-func (e *Engine) startEvents(ctx context.Context, only string, yieldToSchedule bool) error {
+// A non-zero through starts only events up to that id, so a standalone
+// trigger --wait never takes on newer work it would then have to wait for.
+func (e *Engine) startEvents(ctx context.Context, only string, yieldToSchedule bool, through int64) error {
 	pipelines, err := e.Store.ListPipelines(ctx)
 	if err != nil {
 		return err
@@ -179,7 +181,7 @@ func (e *Engine) startEvents(ctx context.Context, only string, yieldToSchedule b
 		}
 		for free := sp.RunLimit() - len(running); free > 0; free-- {
 			ev, err := e.Store.OldestQueuedEvent(ctx, p.Name)
-			if err != nil || ev == nil {
+			if err != nil || ev == nil || (through != 0 && ev.ID > through) {
 				if err != nil {
 					errs = append(errs, err)
 				}
@@ -194,7 +196,7 @@ func (e *Engine) startEvents(ctx context.Context, only string, yieldToSchedule b
 			id, err := e.Store.CreateEventRun(ctx, store.Run{
 				Pipeline: p.Name, Trigger: "event", SpecYAML: p.SpecYAML, SpecHash: p.SpecHash,
 				SourceDir: p.SourceDir, CreatedAt: e.now(),
-			}, stageIDs(sp), ev.ID, sp.RunLimit())
+			}, stageIDs(sp), ev.ID)
 			if errors.Is(err, store.ErrActiveRun) || errors.Is(err, store.ErrNotFound) {
 				break // lost a race; the next pass retries
 			}

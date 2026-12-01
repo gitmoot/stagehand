@@ -152,7 +152,7 @@ func (e *Engine) AddPipeline(ctx context.Context, raw []byte, sourceDir string, 
 	existing, err := e.Store.GetPipeline(ctx, sp.Name)
 	switch {
 	case errors.Is(err, store.ErrNotFound):
-		p := store.Pipeline{Name: sp.Name, SpecYAML: raw, SpecHash: spec.Hash(raw), SourceDir: sourceDir, CreatedAt: now, UpdatedAt: now}
+		p := store.Pipeline{Name: sp.Name, SpecYAML: raw, SpecHash: spec.Hash(raw), SourceDir: sourceDir, CreatedAt: now, UpdatedAt: now, MaxRunning: sp.RunLimit()}
 		if enable {
 			p.Enabled = true
 			p.NextDueAt = firstDue(sp.Schedule, now, e.Jitter)
@@ -165,7 +165,7 @@ func (e *Engine) AddPipeline(ctx context.Context, raw []byte, sourceDir string, 
 	}
 	old, _ := spec.Load(existing.SpecYAML)
 	p := existing
-	p.SpecYAML, p.SpecHash, p.SourceDir, p.UpdatedAt = raw, spec.Hash(raw), sourceDir, now
+	p.SpecYAML, p.SpecHash, p.SourceDir, p.UpdatedAt, p.MaxRunning = raw, spec.Hash(raw), sourceDir, now, sp.RunLimit()
 	if enable && !p.Enabled {
 		p.Enabled = true
 		p.NextDueAt = firstDue(sp.Schedule, now, e.Jitter)
@@ -225,31 +225,21 @@ func (e *Engine) StartRun(ctx context.Context, name, trigger string) (int64, err
 	if err != nil {
 		return 0, fmt.Errorf("stored spec for %q: %w", name, err)
 	}
-	return e.createRun(ctx, p, sp, trigger)
+	return e.createRun(ctx, p, sp, trigger, nil)
 }
 
-func (e *Engine) createRun(ctx context.Context, p store.Pipeline, sp spec.Spec, trigger string) (int64, error) {
+// createRun creates a run of p; a non-nil nextDue moves the pipeline's next
+// due time in the same transaction (a scheduled run consuming its slot).
+func (e *Engine) createRun(ctx context.Context, p store.Pipeline, sp spec.Spec, trigger string, nextDue *time.Time) (int64, error) {
 	id, err := e.Store.CreateRun(ctx, store.Run{
 		Pipeline: p.Name, Trigger: trigger, SpecYAML: p.SpecYAML, SpecHash: p.SpecHash,
 		SourceDir: p.SourceDir, CreatedAt: e.now(),
-	}, stageIDs(sp), sp.RunLimit())
+	}, stageIDs(sp), nextDue)
 	if err == nil {
 		e.Log.Info("run created", "pipeline", p.Name, "run", id, "trigger", trigger)
 		e.signal()
 	}
 	return id, err
-}
-
-// runLimit is the pipeline's current max_running, read from its registered
-// spec so a raised limit also applies to resuming an older run. A run whose
-// pipeline is gone or unreadable falls back to its own snapshot.
-func (e *Engine) runLimit(ctx context.Context, pipeline string, snapshot spec.Spec) int {
-	if p, err := e.Store.GetPipeline(ctx, pipeline); err == nil {
-		if sp, err := spec.Load(p.SpecYAML); err == nil {
-			return sp.RunLimit()
-		}
-	}
-	return snapshot.RunLimit()
 }
 
 // skipRun records a run that a usage limit lasting until until skips before
@@ -318,7 +308,7 @@ func (e *Engine) Resume(ctx context.Context, runID int64, from string) (pipeline
 			ids = append(ids, st.StageID)
 		}
 	}
-	if err := e.Store.ResumeRun(ctx, runID, ids, e.runLimit(ctx, run.Pipeline, sp)); err != nil {
+	if err := e.Store.ResumeRun(ctx, runID, ids); err != nil {
 		return "", err
 	}
 	e.Log.Info("run resumed", "run", runID, "from", from, "stages", ids)
@@ -419,6 +409,9 @@ type LoopOptions struct {
 	// Pipeline, when set, limits event starts and advancing to this one
 	// pipeline.
 	Pipeline string
+	// EventsThrough, when non-zero, starts only events with an id up to
+	// it: a caller waiting for one event's run leaves newer events queued.
+	EventsThrough int64
 	// Done, when set, ends the loop as soon as it reports true after an
 	// advance pass with nothing of the selected work in flight.
 	Done func(context.Context) bool
@@ -449,7 +442,7 @@ func (e *Engine) Loop(ctx context.Context, opts LoopOptions) error {
 			}
 		}
 		if opts.Schedule || opts.Events {
-			if err := e.startEvents(ctx, opts.Pipeline, opts.Schedule); err != nil && ctx.Err() == nil {
+			if err := e.startEvents(ctx, opts.Pipeline, opts.Schedule, opts.EventsThrough); err != nil && ctx.Err() == nil {
 				e.Log.Error("start events", "err", err)
 			}
 		}

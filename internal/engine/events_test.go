@@ -111,9 +111,11 @@ func TestEventRunsNeverOverlapWithinAPipeline(t *testing.T) {
 	}
 }
 
-// peakExec records the most stages running at once and holds each briefly so
-// concurrent runs overlap.
+// peakExec records the most stages running at once. Until want stages have
+// overlapped, each stage waits (up to 5s) for the others, so reaching the
+// peak does not depend on timing; afterwards stages finish at once.
 type peakExec struct {
+	want         int
 	mu           sync.Mutex
 	active, peak int
 	ran          int
@@ -126,7 +128,14 @@ func (p *peakExec) Execute(ctx context.Context, job stage.Job) stage.Result {
 	p.ran++
 	p.mu.Unlock()
 	defer func() { p.mu.Lock(); p.active--; p.mu.Unlock() }()
-	time.Sleep(150 * time.Millisecond)
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		p.mu.Lock()
+		reached := p.peak >= p.want
+		p.mu.Unlock()
+		if reached {
+			break
+		}
+	}
 	return stage.Result{Outcome: stage.Succeeded}
 }
 
@@ -134,7 +143,7 @@ func (p *peakExec) Execute(ctx context.Context, job stage.Job) stage.Result {
 // more, and every event still runs exactly once (#55).
 func TestMaxRunningRunsEventsConcurrentlyUpToTheLimit(t *testing.T) {
 	h := newHarness(t, nil)
-	pe := &peakExec{}
+	pe := &peakExec{want: 3}
 	h.eng.Executors[spec.KindShell] = pe
 	h.add("name: ev\nmax_running: 3\nevents: {max_queued: 10}\nstages:\n  - {id: a, cmd: x}\n", true)
 	for range 7 {
@@ -153,6 +162,43 @@ func TestMaxRunningRunsEventsConcurrentlyUpToTheLimit(t *testing.T) {
 	for _, r := range runs {
 		if r.State != store.RunSucceeded {
 			t.Errorf("run %d %s", r.ID, r.State)
+		}
+	}
+}
+
+// A standalone trigger --wait (no serve) dispatches only its own event and
+// older ones: with free slots it must not start newer events and then wait
+// for them before returning (#55 review).
+func TestWaitingForAnEventLeavesNewerEventsQueued(t *testing.T) {
+	h := newHarness(t, nil)
+	h.add("name: ev\nmax_running: 3\nevents: {max_queued: 10}\nstages:\n  - {id: a, cmd: x}\n", true)
+	var ids []int64
+	for range 3 {
+		res, err := h.trigger("", "x")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, res.Event.ID)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	settled := func(ctx context.Context) bool {
+		ev, err := h.eng.Store.GetEvent(ctx, ids[0])
+		if err != nil || ev.State != store.EventStarted {
+			return false
+		}
+		r, err := h.eng.Store.GetRun(ctx, ev.RunID)
+		return err == nil && r.State != store.RunRunning
+	}
+	if err := h.eng.Loop(ctx, LoopOptions{Events: true, Pipeline: "ev", EventsThrough: ids[0], Done: settled, UntilIdle: true}); err != nil {
+		t.Fatal(err)
+	}
+	if !settled(ctx) {
+		t.Fatal("the awaited event's run did not settle")
+	}
+	for _, id := range ids[1:] {
+		if ev, err := h.eng.Store.GetEvent(ctx, id); err != nil || ev.State != store.EventQueued {
+			t.Errorf("newer event %d %+v, %v; want it left queued", id, ev, err)
 		}
 	}
 }
@@ -191,7 +237,7 @@ func TestMaxRunningKeepsSchedulesCoalescedBesideEventRuns(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := h.eng.startEvents(ctx, "", true); err != nil {
+	if err := h.eng.startEvents(ctx, "", true, 0); err != nil {
 		t.Fatal(err)
 	}
 	if n := byTrigger(); n["schedule"] != 1 || n["event"] != 2 {
@@ -209,7 +255,7 @@ func TestMaxRunningKeepsSchedulesCoalescedBesideEventRuns(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The schedule became due before the queued events arrived: it goes first.
-	if err := h.eng.startEvents(ctx, "", true); err != nil {
+	if err := h.eng.startEvents(ctx, "", true, 0); err != nil {
 		t.Fatal(err)
 	}
 	if n := byTrigger(); n["event"] != 2 || n["schedule"] != 0 {
@@ -400,7 +446,7 @@ func TestPayloadDeletedAtTheMomentTheRunSucceeds(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	if err := h.eng.startEvents(ctx, "", true); err != nil {
+	if err := h.eng.startEvents(ctx, "", true, 0); err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(10 * time.Second)
@@ -643,7 +689,7 @@ func TestDueScheduleDoesNotStarveQueuedEvents(t *testing.T) {
 		if err := h.eng.schedule(ctx); err != nil {
 			t.Fatal(err)
 		}
-		if err := h.eng.startEvents(ctx, "", true); err != nil {
+		if err := h.eng.startEvents(ctx, "", true, 0); err != nil {
 			t.Fatal(err)
 		}
 		runs, _ := h.eng.Runs(ctx, "ev", 10)
