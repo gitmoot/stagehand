@@ -456,12 +456,26 @@ type DueSlot struct {
 	Next time.Time
 }
 
+// registered matches the pipelines row only while it is enabled and still
+// registered with the spec and source directory a run was built from, so a
+// run never starts from a replaced or disabled registration. Every admission
+// path uses it (with registeredArgs), so registration identity has one
+// definition.
+const registered = `name=? AND enabled AND spec_hash=? AND source_dir=?`
+
+func registeredArgs(r Run) []any { return []any{r.Pipeline, r.SpecHash, r.SourceDir} }
+
+// TriggerSchedule is the trigger of a run a schedule slot starts or skips.
+const TriggerSchedule = "schedule"
+
 // consumeSlot moves the pipeline's next due time from slot.Due to
-// slot.Next, but only while the pipeline is still enabled and registered as
-// r was built from (see checkRegistration); otherwise it fails with ErrStale.
+// slot.Next, but only while the pipeline is still registered as r was built
+// from (see registered) and still due at slot.Due; otherwise it fails with
+// ErrStale.
 func consumeSlot(ctx context.Context, tx *sql.Tx, r Run, slot DueSlot) error {
-	res, err := tx.ExecContext(ctx, `UPDATE pipelines SET next_due_at=? WHERE name=? AND enabled AND spec_hash=? AND source_dir=? AND next_due_at=?`,
-		fmtTime(slot.Next), r.Pipeline, r.SpecHash, r.SourceDir, fmtTime(slot.Due))
+	args := append([]any{fmtTime(slot.Next)}, registeredArgs(r)...)
+	res, err := tx.ExecContext(ctx, `UPDATE pipelines SET next_due_at=? WHERE `+registered+` AND next_due_at=?`,
+		append(args, fmtTime(slot.Due))...)
 	if err != nil {
 		return err
 	}
@@ -474,13 +488,11 @@ func consumeSlot(ctx context.Context, tx *sql.Tx, r Run, slot DueSlot) error {
 	return nil
 }
 
-// checkRegistration fails with ErrStale unless the pipeline is enabled and
-// still registered with the spec and source directory r was built from, so
-// a run never starts from a replaced or disabled registration.
+// checkRegistration fails with ErrStale unless the pipeline is still
+// registered as r was built from (see registered).
 func checkRegistration(ctx context.Context, tx *sql.Tx, r Run) error {
 	var n int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pipelines WHERE name=? AND enabled AND spec_hash=? AND source_dir=?`,
-		r.Pipeline, r.SpecHash, r.SourceDir).Scan(&n); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pipelines WHERE `+registered, registeredArgs(r)...).Scan(&n); err != nil {
 		return err
 	}
 	if n != 1 {
@@ -489,12 +501,25 @@ func checkRegistration(ctx context.Context, tx *sql.Tx, r Run) error {
 	return nil
 }
 
-// CreateRun inserts a running run and one pending row per stage, atomically.
-// It fails with ErrActiveRun if the pipeline has no free run slot (see
-// checkRunSlot). A scheduled run passes its slot, which is consumed in the
-// same transaction (ErrStale if the pipeline changed), so a slot is
-// consumed only by a run it starts.
-func (s *Store) CreateRun(ctx context.Context, r Run, stageIDs []string, slot *DueSlot) (int64, error) {
+// CreateRun inserts a running non-scheduled run and one pending row per
+// stage, atomically. It fails with ErrActiveRun if the pipeline has no free
+// run slot (see checkRunSlot). Scheduled runs go through CreateScheduledRun.
+func (s *Store) CreateRun(ctx context.Context, r Run, stageIDs []string) (int64, error) {
+	if r.Trigger == TriggerSchedule {
+		return 0, errors.New("a scheduled run needs its slot: use CreateScheduledRun")
+	}
+	return s.createRun(ctx, r, stageIDs, nil)
+}
+
+// CreateScheduledRun is CreateRun for the schedule slot it consumes in the
+// same transaction (ErrStale if the pipeline changed), so a slot is consumed
+// only by a run it starts. The run's trigger is always TriggerSchedule.
+func (s *Store) CreateScheduledRun(ctx context.Context, r Run, stageIDs []string, slot DueSlot) (int64, error) {
+	r.Trigger = TriggerSchedule
+	return s.createRun(ctx, r, stageIDs, &slot)
+}
+
+func (s *Store) createRun(ctx context.Context, r Run, stageIDs []string, slot *DueSlot) (int64, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -544,7 +569,7 @@ func checkRunSlot(ctx context.Context, tx *sql.Tx, pipeline, trigger string) err
 	if running >= limit {
 		return fmt.Errorf("pipeline %q is at max_running %d (%d running): %w", pipeline, limit, running, ErrActiveRun)
 	}
-	if trigger == "schedule" && scheduled > 0 {
+	if trigger == TriggerSchedule && scheduled > 0 {
 		return fmt.Errorf("pipeline %q already has a running scheduled run, and schedules do not overlap: %w", pipeline, ErrActiveRun)
 	}
 	return nil
@@ -559,8 +584,10 @@ func UsageLimitReason(until time.Time) string {
 // it starts, and consumes the slot, in one transaction: the run and every
 // stage are skipped at once, and a slot is never recorded twice (nor from a
 // pipeline that changed meanwhile: ErrStale). It never exists as running,
-// so it never takes one of the pipeline's running-run slots.
+// so it never takes one of the pipeline's running-run slots. Its trigger is
+// always TriggerSchedule.
 func (s *Store) CreateSkippedRun(ctx context.Context, r Run, stageIDs []string, until time.Time, slot DueSlot) (int64, error) {
+	r.Trigger = TriggerSchedule
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err

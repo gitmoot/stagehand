@@ -77,7 +77,7 @@ func checkRunLimit(t *testing.T, s *Store) {
 		}
 	}
 	r := Run{Pipeline: "p", Trigger: "manual", SpecYAML: []byte("x"), SpecHash: "h", SourceDir: "/", CreatedAt: base}
-	first, err := s.CreateRun(ctx, r, []string{"a"}, nil)
+	first, err := s.CreateRun(ctx, r, []string{"a"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,7 +94,7 @@ func checkRunLimit(t *testing.T, s *Store) {
 	if _, err := s.CreateEventRun(ctx, er, []string{"a"}, events[0].ID); err != nil {
 		t.Fatalf("event run in the second slot: %v", err)
 	}
-	if _, err := s.CreateRun(ctx, r, []string{"a"}, nil); !errors.Is(err, ErrActiveRun) {
+	if _, err := s.CreateRun(ctx, r, []string{"a"}); !errors.Is(err, ErrActiveRun) {
 		t.Fatalf("third run under max_running 2: %v; want ErrActiveRun", err)
 	}
 	if _, err := s.CreateEventRun(ctx, er, []string{"a"}, events[1].ID); !errors.Is(err, ErrActiveRun) {
@@ -112,11 +112,11 @@ func checkRunLimit(t *testing.T, s *Store) {
 	// A replacement lowering the cap to 1 holds at once: one run is still
 	// running, so the freed slot is gone.
 	setCap(1)
-	if _, err := s.CreateRun(ctx, r, []string{"a"}, nil); !errors.Is(err, ErrActiveRun) {
+	if _, err := s.CreateRun(ctx, r, []string{"a"}); !errors.Is(err, ErrActiveRun) {
 		t.Fatalf("run after the cap dropped to 1: %v; want ErrActiveRun", err)
 	}
 	setCap(2)
-	third, err := s.CreateRun(ctx, r, []string{"a"}, nil)
+	third, err := s.CreateRun(ctx, r, []string{"a"})
 	if err != nil {
 		t.Fatalf("run in a freed slot: %v", err)
 	}
@@ -148,7 +148,7 @@ func TestScheduledRunsCoalesceInsideTheAdmissionTransaction(t *testing.T) {
 	}
 	sr := Run{Pipeline: "p", Trigger: "schedule", SpecYAML: []byte("x"), SpecHash: "h", SourceDir: "/", CreatedAt: base}
 	next := base.Add(time.Hour)
-	old, err := s.CreateRun(ctx, sr, []string{"a"}, &DueSlot{Due: base, Next: next})
+	old, err := s.CreateScheduledRun(ctx, sr, []string{"a"}, DueSlot{Due: base, Next: next})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,10 +167,10 @@ func TestScheduledRunsCoalesceInsideTheAdmissionTransaction(t *testing.T) {
 		t.Fatal(err)
 	}
 	later := next.Add(time.Hour)
-	if _, err := s.CreateRun(ctx, sr, []string{"a"}, &DueSlot{Due: next, Next: later}); err != nil {
+	if _, err := s.CreateScheduledRun(ctx, sr, []string{"a"}, DueSlot{Due: next, Next: later}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.CreateRun(ctx, sr, []string{"a"}, &DueSlot{Due: later, Next: later.Add(time.Hour)}); !errors.Is(err, ErrActiveRun) {
+	if _, err := s.CreateScheduledRun(ctx, sr, []string{"a"}, DueSlot{Due: later, Next: later.Add(time.Hour)}); !errors.Is(err, ErrActiveRun) {
 		t.Fatalf("second scheduled run with free slots: %v; want ErrActiveRun", err)
 	}
 	if !dueAt().Equal(later) {
@@ -181,8 +181,11 @@ func TestScheduledRunsCoalesceInsideTheAdmissionTransaction(t *testing.T) {
 	}
 	mr := sr
 	mr.Trigger = "manual"
-	if _, err := s.CreateRun(ctx, mr, []string{"a"}, nil); err != nil {
+	if _, err := s.CreateRun(ctx, mr, []string{"a"}); err != nil {
 		t.Fatalf("manual run beside the scheduled one: %v", err)
+	}
+	if _, err := s.CreateRun(ctx, sr, []string{"a"}); err == nil {
+		t.Fatal("CreateRun took a scheduled run without its slot; want an error")
 	}
 }
 
@@ -216,7 +219,7 @@ func TestStaleRegistrationAdmitsNothing(t *testing.T) {
 		"old dir":      {oldDir, DueSlot{Due: due, Next: tomorrow}},
 		"old due time": {current, DueSlot{Due: base, Next: tomorrow}},
 	} {
-		if _, err := s.CreateRun(ctx, c.r, []string{"a"}, &c.slot); !errors.Is(err, ErrStale) {
+		if _, err := s.CreateScheduledRun(ctx, c.r, []string{"a"}, c.slot); !errors.Is(err, ErrStale) {
 			t.Errorf("%s: run %v; want ErrStale", name, err)
 		}
 		if _, err := s.CreateSkippedRun(ctx, c.r, []string{"a"}, tomorrow, c.slot); !errors.Is(err, ErrStale) {
@@ -244,7 +247,7 @@ func TestStaleRegistrationAdmitsNothing(t *testing.T) {
 	if err := s.UpdatePipeline(ctx, p); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.CreateRun(ctx, current, []string{"a"}, &DueSlot{Due: due, Next: tomorrow}); !errors.Is(err, ErrStale) {
+	if _, err := s.CreateScheduledRun(ctx, current, []string{"a"}, DueSlot{Due: due, Next: tomorrow}); !errors.Is(err, ErrStale) {
 		t.Errorf("scheduled run after a disable: %v; want ErrStale", err)
 	}
 	er := current
@@ -300,7 +303,7 @@ func TestSkippedRunsAndPipelineLimitedUntil(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := Run{Pipeline: "p", Trigger: "schedule", SpecYAML: []byte("x"), SpecHash: "h", SourceDir: "/", CreatedAt: base}
-	if _, err := s.CreateRun(ctx, r, []string{"a"}, nil); err != nil {
+	if _, err := s.CreateScheduledRun(ctx, r, []string{"a"}, DueSlot{Due: base, Next: base}); err != nil {
 		t.Fatal(err)
 	}
 	later := base.Add(time.Hour + 500*time.Millisecond)

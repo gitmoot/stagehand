@@ -177,17 +177,23 @@ func (e *Engine) startEvents(ctx context.Context, only string, yieldToSchedule b
 			}
 			continue
 		}
-		sp, err := spec.Load(p.SpecYAML)
-		if err != nil {
-			continue
-		}
+		// Slots first, against the registered limit: a full pipeline costs
+		// no spec parse or stage list on each poll.
+		limit := max(p.MaxRunning, 1)
 		running, scheduled, err := e.Store.RunSlots(ctx, p.Name)
 		if err != nil {
 			errs = append(errs, err)
 			continue
 		}
+		if running >= limit {
+			continue
+		}
+		sp, err := spec.Load(p.SpecYAML)
+		if err != nil {
+			continue
+		}
 		ids := stageIDs(sp)
-		for limit := sp.RunLimit(); running < limit; {
+		for running < limit {
 			// Yield to an older due schedule only when this loop also runs
 			// schedules and the schedule can take a slot now; otherwise
 			// nothing would dispatch it and the events would wait for it.

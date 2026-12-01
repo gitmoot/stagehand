@@ -225,16 +225,29 @@ func (e *Engine) StartRun(ctx context.Context, name, trigger string) (int64, err
 	if err != nil {
 		return 0, fmt.Errorf("stored spec for %q: %w", name, err)
 	}
-	return e.createRun(ctx, p, sp, trigger, nil)
+	return e.createRun(ctx, p, sp, trigger)
 }
 
-// createRun creates a run of p; a scheduled run passes the slot it consumes
-// in the same transaction.
-func (e *Engine) createRun(ctx context.Context, p store.Pipeline, sp spec.Spec, trigger string, slot *store.DueSlot) (int64, error) {
-	id, err := e.Store.CreateRun(ctx, store.Run{
-		Pipeline: p.Name, Trigger: trigger, SpecYAML: p.SpecYAML, SpecHash: p.SpecHash,
-		SourceDir: p.SourceDir, CreatedAt: e.now(),
-	}, stageIDs(sp), slot)
+func (e *Engine) newRun(p store.Pipeline) store.Run {
+	return store.Run{Pipeline: p.Name, SpecYAML: p.SpecYAML, SpecHash: p.SpecHash, SourceDir: p.SourceDir, CreatedAt: e.now()}
+}
+
+// createRun creates a non-scheduled run of p.
+func (e *Engine) createRun(ctx context.Context, p store.Pipeline, sp spec.Spec, trigger string) (int64, error) {
+	r := e.newRun(p)
+	r.Trigger = trigger
+	id, err := e.Store.CreateRun(ctx, r, stageIDs(sp))
+	return e.created(p, id, trigger, err)
+}
+
+// scheduleRun creates a scheduled run of p that consumes slot in the same
+// transaction.
+func (e *Engine) scheduleRun(ctx context.Context, p store.Pipeline, sp spec.Spec, slot store.DueSlot) (int64, error) {
+	id, err := e.Store.CreateScheduledRun(ctx, e.newRun(p), stageIDs(sp), slot)
+	return e.created(p, id, store.TriggerSchedule, err)
+}
+
+func (e *Engine) created(p store.Pipeline, id int64, trigger string, err error) (int64, error) {
 	if err == nil {
 		e.Log.Info("run created", "pipeline", p.Name, "run", id, "trigger", trigger)
 		e.signal()
@@ -242,15 +255,12 @@ func (e *Engine) createRun(ctx context.Context, p store.Pipeline, sp spec.Spec, 
 	return id, err
 }
 
-// skipRun records a run that a usage limit lasting until until skips before
-// any of its stages starts, and consumes its scheduled slot, at once.
-func (e *Engine) skipRun(ctx context.Context, p store.Pipeline, sp spec.Spec, trigger string, until time.Time, slot store.DueSlot) (int64, error) {
-	id, err := e.Store.CreateSkippedRun(ctx, store.Run{
-		Pipeline: p.Name, Trigger: trigger, SpecYAML: p.SpecYAML, SpecHash: p.SpecHash,
-		SourceDir: p.SourceDir, CreatedAt: e.now(),
-	}, stageIDs(sp), until, slot)
+// skipRun records a scheduled run that a usage limit lasting until until
+// skips before any of its stages starts, and consumes its slot, at once.
+func (e *Engine) skipRun(ctx context.Context, p store.Pipeline, sp spec.Spec, until time.Time, slot store.DueSlot) (int64, error) {
+	id, err := e.Store.CreateSkippedRun(ctx, e.newRun(p), stageIDs(sp), until, slot)
 	if err == nil {
-		e.Log.Info("run skipped", "pipeline", p.Name, "run", id, "trigger", trigger, "reason", store.UsageLimitReason(until))
+		e.Log.Info("run skipped", "pipeline", p.Name, "run", id, "trigger", store.TriggerSchedule, "reason", store.UsageLimitReason(until))
 	}
 	return id, err
 }
@@ -410,9 +420,12 @@ type LoopOptions struct {
 	// pipeline.
 	Pipeline string
 	// EventsThrough, when non-zero, starts only events with an id up to
-	// it. Until that event has a run, the pipeline's running runs advance
-	// (they hold the slots it needs); once it has one, only that run does:
-	// a caller waiting for one event neither starts nor waits for other work.
+	// it, and launches stages only for the work that event needs: until it
+	// has a run, the pipeline's oldest running run (the next slot to free);
+	// once it has one, only that run. Every other run of the pipeline is
+	// still advanced without launching anything, so stages already started
+	// fold and honour cancels; a caller waiting for one event neither
+	// starts nor waits for other work.
 	EventsThrough int64
 	// Done, when set, ends the loop as soon as it reports true after an
 	// advance pass with nothing of the selected work in flight.
@@ -436,6 +449,7 @@ func (e *Engine) Loop(ctx context.Context, opts LoopOptions) error {
 		// A caller's goal already met (e.g. its run settled while another
 		// process held the lock) ends the loop before it dispatches work.
 		if opts.Done != nil && opts.Done(ctx) && e.inflightCount() == 0 {
+			e.foldFinished(ctx, opts)
 			return nil
 		}
 		if opts.Schedule {
@@ -448,11 +462,8 @@ func (e *Engine) Loop(ctx context.Context, opts LoopOptions) error {
 				e.Log.Error("start events", "err", err)
 			}
 		}
-		only := opts.Only
-		if run := e.awaitedRun(ctx, opts.EventsThrough); run != 0 {
-			only = map[int64]bool{run: true}
-		}
-		busy, err := e.advanceAll(ctx, only, opts.Pipeline)
+		starts := e.awaitStarts(ctx, opts.EventsThrough, opts.Pipeline)
+		busy, err := e.advanceAll(ctx, opts.Only, opts.Pipeline, starts)
 		if err != nil && ctx.Err() == nil {
 			e.Log.Error("advance", "err", err)
 		}
@@ -476,6 +487,7 @@ func (e *Engine) Loop(ctx context.Context, opts LoopOptions) error {
 			lastSweep = time.Now()
 		}
 		if opts.Done != nil && err == nil && opts.Done(ctx) && e.inflightCount() == 0 {
+			e.foldFinished(ctx, opts)
 			return nil
 		}
 		if opts.UntilIdle && !busy && err == nil {
@@ -488,6 +500,16 @@ func (e *Engine) Loop(ctx context.Context, opts LoopOptions) error {
 		case <-e.wake:
 		case <-time.After(poll):
 		}
+	}
+}
+
+// foldFinished advances the selected runs once without launching anything,
+// so an attempt that finished since the last pass (e.g. a stage a cancel
+// just stopped) is folded by the loop that ran it, not left for another
+// process. Loop calls it before returning on Done.
+func (e *Engine) foldFinished(ctx context.Context, opts LoopOptions) {
+	if _, err := e.advanceAll(ctx, opts.Only, opts.Pipeline, map[int64]bool{}); err != nil && ctx.Err() == nil {
+		e.Log.Error("final advance", "err", err)
 	}
 }
 
@@ -504,7 +526,7 @@ func (e *Engine) stopAll(only map[int64]bool) {
 	e.wg.Wait()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if _, err := e.advanceAll(ctx, only, ""); err != nil {
+	if _, err := e.advanceAll(ctx, only, "", nil); err != nil {
 		e.Log.Error("final advance", "err", err)
 	}
 }
@@ -544,21 +566,34 @@ func (e *Engine) inflightCount() int {
 	return len(e.inflight)
 }
 
-// awaitedRun is the run of event id once it has one, else 0.
-func (e *Engine) awaitedRun(ctx context.Context, id int64) int64 {
+// awaitStarts is the set of runs that may launch stages while a caller
+// waits for event id of pipeline (nil: every run may). Once the event has a
+// run, that run alone; while it is queued, the pipeline's oldest running
+// run, whose end frees the next slot; otherwise none.
+func (e *Engine) awaitStarts(ctx context.Context, id int64, pipeline string) map[int64]bool {
 	if id == 0 {
-		return 0
+		return nil
 	}
+	starts := map[int64]bool{}
 	ev, err := e.Store.GetEvent(ctx, id)
-	if err != nil || ev.State != store.EventStarted {
-		return 0
+	if err != nil {
+		return starts
 	}
-	return ev.RunID
+	switch ev.State {
+	case store.EventStarted:
+		starts[ev.RunID] = true
+	case store.EventQueued:
+		if ids, err := e.Store.ActiveRunIDs(ctx, pipeline); err == nil && len(ids) > 0 {
+			starts[ids[0]] = true
+		}
+	}
+	return starts
 }
 
-// advanceAll advances every selected running run. busy reports whether any
-// selected run is still running afterwards.
-func (e *Engine) advanceAll(ctx context.Context, only map[int64]bool, pipeline string) (busy bool, err error) {
+// advanceAll advances every selected running run; a run not in starts
+// (when starts is non-nil) is advanced without launching stages. busy
+// reports whether any selected run is still running afterwards.
+func (e *Engine) advanceAll(ctx context.Context, only map[int64]bool, pipeline string, starts map[int64]bool) (busy bool, err error) {
 	runs, err := e.Store.ActiveRuns(ctx)
 	if err != nil {
 		return e.inflightCount() > 0, err
@@ -568,7 +603,7 @@ func (e *Engine) advanceAll(ctx context.Context, only map[int64]bool, pipeline s
 		if (only != nil && !only[r.ID]) || (pipeline != "" && r.Pipeline != pipeline) {
 			continue
 		}
-		running, err := e.advance(ctx, r)
+		running, err := e.advance(ctx, r, starts == nil || starts[r.ID])
 		if err != nil {
 			errs = append(errs, fmt.Errorf("run %d: %w", r.ID, err))
 		}

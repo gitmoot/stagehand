@@ -18,8 +18,11 @@ import (
 
 // advance moves one running run forward: fold finished attempts, honour a
 // cancel request, start ready stages, and settle the run once nothing runs.
-// It reports whether the run is still running.
-func (e *Engine) advance(ctx context.Context, run store.Run) (bool, error) {
+// With start false it launches nothing: it still folds finished attempts and
+// honours a cancel request for stages this engine started, and leaves pending
+// stages to a later pass that may start them. It reports whether the run is
+// still running.
+func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, error) {
 	sp, err := spec.Load(run.SpecYAML)
 	if err != nil {
 		return false, e.Store.FinishRun(ctx, run.ID, store.RunFailed, "", "stored spec no longer loads: "+err.Error(), e.now())
@@ -118,6 +121,13 @@ func (e *Engine) advance(ctx context.Context, run store.Run) (bool, error) {
 		}
 		e.Log.Info("run cancelled", "run", run.ID)
 		return false, e.Store.FinishRun(ctx, run.ID, store.RunCancelled, "", errCancelled.Error(), e.now())
+	}
+	if !start {
+		for _, st := range stages {
+			if st.State == store.StageRunning || st.State == store.StagePending {
+				return true, nil
+			}
+		}
 	}
 
 	// Start every pending stage whose needs all succeeded.
@@ -563,9 +573,9 @@ func (e *Engine) schedule(ctx context.Context) error {
 			// A usage limit still holds: record the slot as skipped,
 			// without starting anything, and move on to the next slot in
 			// the same transaction, so a slot is never recorded twice.
-			_, err = e.skipRun(ctx, p, sp, "schedule", *until, slot)
+			_, err = e.skipRun(ctx, p, sp, *until, slot)
 		} else {
-			_, err = e.createRun(ctx, p, sp, "schedule", &slot)
+			_, err = e.scheduleRun(ctx, p, sp, slot)
 		}
 		if err != nil && !errors.Is(err, store.ErrActiveRun) && !errors.Is(err, store.ErrStale) {
 			errs = append(errs, err)
