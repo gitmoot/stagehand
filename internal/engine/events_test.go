@@ -111,8 +111,599 @@ func TestEventRunsNeverOverlapWithinAPipeline(t *testing.T) {
 	}
 }
 
+// peakExec records the most stages running at once. The first want stages
+// block until all of them run together (a shared gate opens at want), so the
+// peak never depends on timing; a stage that sees the gate stay shut for 10s
+// records timedOut and the test fails rather than passing on a lucky run.
+type peakExec struct {
+	want         int
+	mu           sync.Mutex
+	active, peak int
+	ran          int
+	timedOut     bool
+	gate         chan struct{}
+	once         sync.Once
+}
+
+func (p *peakExec) Execute(ctx context.Context, job stage.Job) stage.Result {
+	p.mu.Lock()
+	if p.gate == nil {
+		p.gate = make(chan struct{})
+	}
+	gate := p.gate
+	p.active++
+	p.peak = max(p.peak, p.active)
+	p.ran++
+	if p.active >= p.want {
+		p.once.Do(func() { close(gate) })
+	}
+	p.mu.Unlock()
+	defer func() { p.mu.Lock(); p.active--; p.mu.Unlock() }()
+	select {
+	case <-gate:
+	case <-ctx.Done():
+	case <-time.After(10 * time.Second):
+		p.mu.Lock()
+		p.timedOut = true
+		p.mu.Unlock()
+	}
+	return stage.Result{Outcome: stage.Succeeded}
+}
+
+// max_running: 3 runs queued events of one pipeline three at a time, never
+// more, and every event still runs exactly once (#55).
+func TestMaxRunningRunsEventsConcurrentlyUpToTheLimit(t *testing.T) {
+	h := newHarness(t, nil)
+	pe := &peakExec{want: 3}
+	h.eng.Executors[spec.KindShell] = pe
+	h.add("name: ev\nmax_running: 3\nevents: {max_queued: 10}\nstages:\n  - {id: a, cmd: x}\n", true)
+	for range 7 {
+		if _, err := h.trigger("", "x"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.drain()
+	if pe.timedOut || pe.peak != 3 || pe.ran != 7 {
+		t.Fatalf("peak %d concurrent, %d ran, gate timed out %v; want 3, 7, false", pe.peak, pe.ran, pe.timedOut)
+	}
+	runs, _ := h.eng.Runs(context.Background(), "ev", 10)
+	if len(runs) != 7 {
+		t.Fatalf("%d runs, want 7", len(runs))
+	}
+	for _, r := range runs {
+		if r.State != store.RunSucceeded {
+			t.Errorf("run %d %s", r.ID, r.State)
+		}
+	}
+}
+
+// A standalone trigger --wait (no serve) dispatches only its own event and
+// older ones, and once its event has a run advances only that run: with free
+// slots it must neither start newer events nor run other runs of the
+// pipeline (here a manual run created before it and one after it), and then
+// wait for them before returning (#55 review).
+func TestWaitingForAnEventLeavesOtherWorkAlone(t *testing.T) {
+	h := newHarness(t, nil)
+	h.add("name: ev\nmax_running: 4\nevents: {max_queued: 10}\nstages:\n  - {id: a, cmd: x}\n", true)
+	var ids []int64
+	for range 3 {
+		res, err := h.trigger("", "x")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, res.Event.ID)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	before := h.start("ev")
+	if _, err := h.eng.startEvents(ctx, "ev", false, ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	after := h.start("ev")
+	settled := func(ctx context.Context) bool {
+		ev, err := h.eng.Store.GetEvent(ctx, ids[0])
+		if err != nil || ev.State != store.EventStarted {
+			return false
+		}
+		r, err := h.eng.Store.GetRun(ctx, ev.RunID)
+		return err == nil && r.State != store.RunRunning
+	}
+	if err := h.eng.Loop(ctx, LoopOptions{Events: true, Pipeline: "ev", EventsThrough: ids[0], Done: settled, UntilIdle: true}); err != nil {
+		t.Fatal(err)
+	}
+	if !settled(ctx) {
+		t.Fatal("the awaited event's run did not settle")
+	}
+	for _, id := range ids[1:] {
+		if ev, err := h.eng.Store.GetEvent(ctx, id); err != nil || ev.State != store.EventQueued {
+			t.Errorf("newer event %d %+v, %v; want it left queued", id, ev, err)
+		}
+	}
+	for _, id := range []int64{before, after} {
+		if r, err := h.eng.Store.GetRun(ctx, id); err != nil || r.State != store.RunRunning {
+			t.Errorf("manual run %+v, %v; want it untouched", r, err)
+		}
+	}
+	if n := h.ex.callCount("a"); n != 1 {
+		t.Errorf("%d stage executions; want only the awaited run's", n)
+	}
+}
+
+// A standalone trigger --wait on a full pipeline launches only the oldest
+// running run (the next slot to free), not every slot holder: the newer
+// manual run never starts, so the waiter does not wait for it (#55 review).
+func TestWaitingOnAFullPipelineStartsOnlyTheNextSlotToFree(t *testing.T) {
+	h := newHarness(t, nil)
+	h.add("name: ev\nmax_running: 2\nevents: {max_queued: 10}\nstages:\n  - {id: a, cmd: x}\n", true)
+	oldest, newer := h.start("ev"), h.start("ev")
+	res, err := h.trigger("", "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := h.eng.Loop(ctx, LoopOptions{Events: true, Pipeline: "ev", EventsThrough: res.Event.ID, Done: h.eventSettled(res.Event.ID)}); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := h.eng.Store.GetRun(ctx, oldest); err != nil || r.State != store.RunSucceeded {
+		t.Errorf("oldest run %+v, %v; want it run to free the slot", r, err)
+	}
+	if r, err := h.eng.Store.GetRun(ctx, newer); err != nil || r.State != store.RunRunning {
+		t.Errorf("newer run %+v, %v; want it untouched", r, err)
+	}
+	if n := h.ex.callCount("a"); n != 2 {
+		t.Errorf("%d stage executions; want the oldest run's and the awaited run's", n)
+	}
+}
+
+// Once the awaited run is admitted, a stage the waiter started for another
+// run still folds and honours a cancel request (#55 review).
+func TestWaitingKeepsHonouringCancelForStagesItStarted(t *testing.T) {
+	h := newHarness(t, map[string][]string{"a": {"hang", "ok"}})
+	h.ex.started = make(chan string, 4)
+	h.add("name: ev\nmax_running: 2\nevents: {max_queued: 10}\nstages:\n  - {id: a, cmd: x}\n", true)
+	oldest, newer := h.start("ev"), h.start("ev")
+	res, err := h.trigger("", "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- h.eng.Loop(ctx, LoopOptions{Events: true, Pipeline: "ev", EventsThrough: res.Event.ID, Done: h.eventSettled(res.Event.ID)})
+	}()
+	h.awaitStart(ctx, done, "the oldest run's stage")
+	if err := h.eng.Store.FinishRun(ctx, newer, store.RunFailed, "", "settled elsewhere", h.now); err != nil {
+		t.Fatal(err)
+	}
+	h.awaitStart(ctx, done, "the awaited run's stage in the freed slot")
+	if err := h.eng.Cancel(ctx, oldest); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("loop: %v; want it to stop the cancelled stage and return", err)
+	}
+	if r, err := h.eng.Store.GetRun(ctx, oldest); err != nil || r.State != store.RunCancelled {
+		t.Errorf("oldest run %+v, %v; want cancelled", r, err)
+	}
+}
+
+// A cancel already requested frees its slot before the waiter decides what
+// to launch: the awaited event takes that slot and the other running run is
+// never started (#55 review).
+func TestWaitingUsesASlotAPendingCancelFrees(t *testing.T) {
+	h := newHarness(t, nil)
+	h.add("name: ev\nmax_running: 2\nevents: {max_queued: 10}\nstages:\n  - {id: a, cmd: x}\n", true)
+	oldest, newer := h.start("ev"), h.start("ev")
+	res, err := h.trigger("", "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := h.eng.Cancel(ctx, newer); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.eng.Loop(ctx, LoopOptions{Events: true, Pipeline: "ev", EventsThrough: res.Event.ID, Done: h.eventSettled(res.Event.ID)}); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := h.eng.Store.GetRun(ctx, newer); err != nil || r.State != store.RunCancelled {
+		t.Errorf("cancelled run %+v, %v; want cancelled", r, err)
+	}
+	if r, err := h.eng.Store.GetRun(ctx, oldest); err != nil || r.State != store.RunRunning {
+		t.Errorf("oldest run %+v, %v; want it never started", r, err)
+	}
+	if n := h.ex.callCount("a"); n != 1 {
+		t.Errorf("%d stage executions; want only the awaited run's", n)
+	}
+}
+
+// A run the waiter no longer launches for still settles once nothing in it
+// can run: its failed stage's dependents are skipped and its slot frees,
+// instead of the run staying running (#55 review).
+func TestWaitingSettlesARunThatCanNoLongerProgress(t *testing.T) {
+	h := newHarness(t, map[string][]string{"a": {"fail-later", "ok"}})
+	h.ex.started = make(chan string, 8)
+	h.ex.release = make(chan struct{})
+	h.add("name: ev\nmax_running: 2\nevents: {max_queued: 10}\nstages:\n  - {id: a, cmd: x}\n  - {id: b, cmd: x, needs: [a]}\n", true)
+	oldest, newer := h.start("ev"), h.start("ev")
+	res, err := h.trigger("", "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- h.eng.Loop(ctx, LoopOptions{Events: true, Pipeline: "ev", EventsThrough: res.Event.ID, Done: h.eventSettled(res.Event.ID)})
+	}()
+	h.awaitStart(ctx, done, "the oldest run's stage a")
+	if err := h.eng.Cancel(ctx, newer); err != nil {
+		t.Fatal(err)
+	}
+	h.awaitStart(ctx, done, "the awaited run's stage a in the freed slot")
+	close(h.ex.release) // the oldest run's a fails; its b can never run
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if r, err := h.eng.Store.GetRun(ctx, oldest); err != nil || r.State != store.RunFailed {
+		t.Errorf("oldest run %+v, %v; want failed, not left holding a slot", r, err)
+	}
+	if running, _, err := h.eng.Store.RunSlots(ctx, "ev"); err != nil || running != 0 {
+		t.Errorf("%d runs still running, %v; want 0", running, err)
+	}
+}
+
+// A waiter that admits an older event alongside its own runs it to the end,
+// in order, even when its own run settles first; a newer event stays queued
+// (#55 review).
+func TestWaitingDrainsOlderEventsItAdmits(t *testing.T) {
+	h := newHarness(t, nil)
+	h.ex.release = make(chan struct{})
+	h.add("name: ev\nmax_running: 2\nevents: {max_queued: 10}\nstages:\n  - {id: a, cmd: x}\n  - {id: b, cmd: x, needs: [a]}\n", true)
+	var ids []int64
+	for range 3 {
+		res, err := h.trigger("", "x")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, res.Event.ID)
+	}
+	h.ex.stepFor = func(job stage.Job) string { // gate the older event's stage a
+		if ev, err := h.eng.Store.GetEvent(context.Background(), ids[0]); err == nil && job.RunID == ev.RunID && job.Stage.ID == "a" {
+			return "ok-later"
+		}
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- h.eng.Loop(ctx, LoopOptions{Events: true, Pipeline: "ev", EventsThrough: ids[1], Done: h.eventSettled(ids[1])})
+	}()
+	for settled := h.eventSettled(ids[1]); !settled(ctx); time.Sleep(5 * time.Millisecond) {
+		select {
+		case err := <-done:
+			t.Fatalf("loop ended (%v) before the awaited run settled", err)
+		case <-ctx.Done():
+			t.Fatal("the awaited run never settled")
+		default:
+		}
+	}
+	close(h.ex.release) // the older event's stage a finishes only now
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range ids[:2] {
+		ev, err := h.eng.Store.GetEvent(ctx, id)
+		if err != nil || ev.State != store.EventStarted {
+			t.Fatalf("event %d %+v, %v; want started", id, ev, err)
+		}
+		if r, err := h.eng.Store.GetRun(ctx, ev.RunID); err != nil || r.State != store.RunSucceeded {
+			t.Errorf("event %d run %+v, %v; want succeeded, not stranded", id, r, err)
+		}
+	}
+	if ev, err := h.eng.Store.GetEvent(ctx, ids[2]); err != nil || ev.State != store.EventQueued {
+		t.Errorf("newer event %+v, %v; want queued", ev, err)
+	}
+}
+
+// A resumed run of an older event is not part of a later waiter's drain:
+// with a free slot the waiter runs its own event and leaves the resume to
+// the dispatcher (#55 review).
+func TestWaitingLeavesAResumedOlderEventAlone(t *testing.T) {
+	h := newHarness(t, map[string][]string{"a": {"fail", "ok"}})
+	h.add("name: ev\nmax_running: 2\nevents: {max_queued: 10}\nstages:\n  - {id: a, cmd: x}\n", true)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	older, err := h.trigger("", "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.eng.Loop(ctx, LoopOptions{Events: true, Pipeline: "ev", EventsThrough: older.Event.ID, Done: h.eventSettled(older.Event.ID)}); err != nil {
+		t.Fatal(err)
+	}
+	ev, err := h.eng.Store.GetEvent(ctx, older.Event.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.eng.Resume(ctx, ev.RunID, ""); err != nil {
+		t.Fatal(err)
+	}
+	res, err := h.trigger("", "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.eng.Loop(ctx, LoopOptions{Events: true, Pipeline: "ev", EventsThrough: res.Event.ID, Done: h.eventSettled(res.Event.ID)}); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := h.eng.Store.GetRun(ctx, ev.RunID); err != nil || r.State != store.RunRunning {
+		t.Errorf("resumed run %+v, %v; want it left running for the dispatcher", r, err)
+	}
+	if n := h.ex.callCount("a"); n != 2 {
+		t.Errorf("%d stage executions; want the older event's first attempt and the awaited run's", n)
+	}
+}
+
+// A run the drain admitted stops being its work once it settles: resumed
+// while the waiter is still running its own event, it keeps its id but is
+// left to the dispatcher (#55 review).
+func TestWaitingLeavesARunResumedDuringTheDrain(t *testing.T) {
+	h := newHarness(t, nil)
+	h.ex.release = make(chan struct{})
+	h.add("name: ev\nmax_running: 2\nevents: {max_queued: 10}\nstages:\n  - {id: a, cmd: x}\n", true)
+	older, err := h.trigger("", "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := h.trigger("", "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	runOf := func(id int64) int64 {
+		ev, err := h.eng.Store.GetEvent(context.Background(), id)
+		if err != nil {
+			return 0
+		}
+		return ev.RunID
+	}
+	h.ex.stepFor = func(job stage.Job) string {
+		switch job.RunID {
+		case runOf(older.Event.ID):
+			return "fail"
+		case runOf(res.Event.ID):
+			return "ok-later" // still executing while the older run is resumed
+		}
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- h.eng.Loop(ctx, LoopOptions{Events: true, Pipeline: "ev", EventsThrough: res.Event.ID, Done: h.eventSettled(res.Event.ID)})
+	}()
+	resumed := false
+	for !resumed {
+		if r, err := h.eng.Store.GetRun(ctx, runOf(older.Event.ID)); err == nil && r.State == store.RunFailed {
+			if _, err := h.eng.Resume(ctx, r.ID, ""); err != nil {
+				t.Fatal(err)
+			}
+			resumed = true
+			continue
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("loop ended (%v) before the older run failed", err)
+		case <-ctx.Done():
+			t.Fatal("the older run never failed")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	close(h.ex.release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if r, err := h.eng.Store.GetRun(ctx, runOf(older.Event.ID)); err != nil || r.State != store.RunRunning {
+		t.Errorf("resumed run %+v, %v; want it left running for the dispatcher", r, err)
+	}
+	if n := h.ex.callCount("a"); n != 2 {
+		t.Errorf("%d stage executions; want the older run's first attempt and the awaited run's", n)
+	}
+}
+
+// The awaited run stays the waiter's work when it is resumed during the
+// drain: the resume runs, and the waiter returns once it and the older run
+// it admitted have ended, instead of waiting on a run nobody executes (#55
+// review).
+func TestWaitingRunsTheAwaitedRunWhenItIsResumed(t *testing.T) {
+	h := newHarness(t, nil)
+	h.ex.release = make(chan struct{})
+	h.add("name: ev\nmax_running: 2\nevents: {max_queued: 10}\nstages:\n  - {id: a, cmd: x}\n", true)
+	older, err := h.trigger("", "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := h.trigger("", "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	runOf := func(id int64) int64 {
+		ev, err := h.eng.Store.GetEvent(context.Background(), id)
+		if err != nil {
+			return 0
+		}
+		return ev.RunID
+	}
+	var targetCalls int
+	h.ex.stepFor = func(job stage.Job) string {
+		switch job.RunID {
+		case runOf(older.Event.ID):
+			return "ok-later" // still running while the target is resumed
+		case runOf(res.Event.ID):
+			targetCalls++
+			if targetCalls == 1 {
+				return "fail"
+			}
+		}
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- h.eng.Loop(ctx, LoopOptions{Events: true, Pipeline: "ev", EventsThrough: res.Event.ID, Done: h.eventSettled(res.Event.ID)})
+	}()
+	for resumed := false; !resumed; {
+		if r, err := h.eng.Store.GetRun(ctx, runOf(res.Event.ID)); err == nil && r.State == store.RunFailed {
+			if _, err := h.eng.Resume(ctx, r.ID, ""); err != nil {
+				t.Fatal(err)
+			}
+			resumed = true
+			continue
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("loop ended (%v) before the target failed", err)
+		case <-ctx.Done():
+			t.Fatal("the target never failed")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	close(h.ex.release)
+	if err := <-done; err != nil {
+		t.Fatalf("loop: %v; want it to run the resumed target and return", err)
+	}
+	for _, id := range []int64{older.Event.ID, res.Event.ID} {
+		if r, err := h.eng.Store.GetRun(ctx, runOf(id)); err != nil || r.State != store.RunSucceeded {
+			t.Errorf("event %d run %+v, %v; want succeeded", id, r, err)
+		}
+	}
+}
+
+// A queued target that the run cap is not holding back (here the pipeline
+// was disabled, with a slot free) gives the waiter no reason to start other
+// work (#55 review).
+func TestWaitingStartsNothingWhenTheCapIsNotTheBlocker(t *testing.T) {
+	h := newHarness(t, nil)
+	h.add("name: ev\nmax_running: 2\nevents: {max_queued: 10}\nstages:\n  - {id: a, cmd: x}\n", true)
+	manual := h.start("ev")
+	res, err := h.trigger("", "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.eng.SetEnabled(context.Background(), "ev", false); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	if err := h.eng.Loop(ctx, LoopOptions{Events: true, Pipeline: "ev", EventsThrough: res.Event.ID, Done: h.eventSettled(res.Event.ID)}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("loop: %v; want it still waiting at the deadline", err)
+	}
+	if n := h.ex.callCount("a"); n != 0 {
+		t.Errorf("%d stage executions; want none: the manual run cannot unblock the event", n)
+	}
+	if r, err := h.eng.Store.GetRun(context.Background(), manual); err != nil || r.State != store.RunRunning {
+		t.Errorf("manual run %+v, %v; want it untouched", r, err)
+	}
+}
+
+// awaitStart waits for the next stage start, failing (rather than hanging)
+// if the loop ends or ctx expires first.
+func (h *harness) awaitStart(ctx context.Context, done <-chan error, what string) {
+	h.t.Helper()
+	select {
+	case <-h.ex.started:
+	case err := <-done:
+		h.t.Fatalf("loop ended (%v) before %s started", err, what)
+	case <-ctx.Done():
+		h.t.Fatalf("%s never started", what)
+	}
+}
+
+// eventSettled reports whether event id has a run that is no longer running.
+func (h *harness) eventSettled(id int64) func(context.Context) bool {
+	return func(ctx context.Context) bool {
+		ev, err := h.eng.Store.GetEvent(ctx, id)
+		if err != nil || ev.State != store.EventStarted {
+			return false
+		}
+		r, err := h.eng.Store.GetRun(ctx, ev.RunID)
+		return err == nil && r.State != store.RunRunning
+	}
+}
+
+// With free slots, a schedule still never starts a second scheduled run, and
+// a due schedule waiting on its running run does not hold events back; once
+// it can fire, an older due schedule takes the next slot before newer events.
+func TestMaxRunningKeepsSchedulesCoalescedBesideEventRuns(t *testing.T) {
+	h := newHarness(t, nil)
+	h.add("name: ev\nmax_running: 3\nschedule: {interval: 1h}\nevents: {max_queued: 10}\nstages:\n  - {id: a, cmd: x}\n", true)
+	ctx := context.Background()
+	if err := h.eng.schedule(ctx); err != nil {
+		t.Fatal(err)
+	}
+	h.now = h.now.Add(2 * time.Hour)
+	if err := h.eng.schedule(ctx); err != nil {
+		t.Fatal(err)
+	}
+	byTrigger := func() map[string]int {
+		t.Helper()
+		running, scheduled, err := h.eng.Store.RunSlots(ctx, "ev")
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := map[string]int{}
+		if scheduled > 0 {
+			n["schedule"] = scheduled
+		}
+		if running > scheduled {
+			n["event"] = running - scheduled
+		}
+		return n
+	}
+	if n := byTrigger(); n["schedule"] != 1 || len(n) != 1 {
+		t.Fatalf("running %v; want one scheduled run despite free slots", n)
+	}
+	for range 4 {
+		if _, err := h.trigger("", "x"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := h.eng.startEvents(ctx, "", true, 0); err != nil {
+		t.Fatal(err)
+	}
+	if n := byTrigger(); n["schedule"] != 1 || n["event"] != 2 {
+		t.Fatalf("running %v; want the scheduled run plus two event runs", n)
+	}
+	st, err := h.eng.Status(ctx, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ps := st.Pipelines[0]; ps.MaxRunning != 3 || len(ps.ActiveRunIDs) != 3 || ps.QueuedEvents != 2 || ps.ActiveRunID == nil || *ps.ActiveRunID != ps.ActiveRunIDs[0] {
+		t.Fatalf("status %+v; want 3/3 running, 2 queued", ps)
+	}
+	sched, _ := h.eng.Store.ActiveRunIDs(ctx, "ev") // the scheduled run is the oldest
+	if err := h.eng.Store.FinishRun(ctx, sched[0], store.RunSucceeded, "", "", h.now); err != nil {
+		t.Fatal(err)
+	}
+	// The schedule became due before the queued events arrived: it goes first.
+	if _, err := h.eng.startEvents(ctx, "", true, 0); err != nil {
+		t.Fatal(err)
+	}
+	if n := byTrigger(); n["event"] != 2 || n["schedule"] != 0 {
+		t.Fatalf("running %v; events must yield the slot to the older due schedule", n)
+	}
+	if err := h.eng.schedule(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := byTrigger(); n["schedule"] != 1 || n["event"] != 2 {
+		t.Fatalf("running %v; want the due schedule in the freed slot", n)
+	}
+}
+
 // overlapExec turns limitedExec's overlap check on for shell stages without
-// its concurrency limit, to prove the one-run-per-pipeline rule alone keeps
+// its concurrency limit, to prove the default max_running of 1 alone keeps
 // event runs sequential.
 type overlapExec struct{ inner *limitedExec }
 
@@ -288,12 +879,12 @@ func TestPayloadDeletedAtTheMomentTheRunSucceeds(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	if err := h.eng.startEvents(ctx, "", true); err != nil {
+	if _, err := h.eng.startEvents(ctx, "", true, 0); err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		busy, err := h.eng.advanceAll(ctx, nil, "")
+		busy, err := h.eng.advanceAll(ctx, advanceScope{launch: true})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -531,7 +1122,7 @@ func TestDueScheduleDoesNotStarveQueuedEvents(t *testing.T) {
 		if err := h.eng.schedule(ctx); err != nil {
 			t.Fatal(err)
 		}
-		if err := h.eng.startEvents(ctx, "", true); err != nil {
+		if _, err := h.eng.startEvents(ctx, "", true, 0); err != nil {
 			t.Fatal(err)
 		}
 		runs, _ := h.eng.Runs(ctx, "ev", 10)

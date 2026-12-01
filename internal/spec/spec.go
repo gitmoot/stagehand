@@ -63,13 +63,16 @@ var AgentEfforts = []string{"off", "minimal", "low", "medium", "high", "xhigh", 
 
 // Spec is one pipeline file.
 type Spec struct {
-	Name        string            `yaml:"name"`
-	Description string            `yaml:"description,omitempty"`
-	Schedule    *Schedule         `yaml:"schedule,omitempty"`
-	Events      *Events           `yaml:"events,omitempty"`
-	EnvFile     string            `yaml:"env_file,omitempty"`
-	Env         map[string]string `yaml:"env,omitempty"`
-	Stages      []Stage           `yaml:"stages"`
+	Name        string    `yaml:"name"`
+	Description string    `yaml:"description,omitempty"`
+	Schedule    *Schedule `yaml:"schedule,omitempty"`
+	Events      *Events   `yaml:"events,omitempty"`
+	// MaxRunning is how many runs of the pipeline may be running at once.
+	// 0 means 1, today's one-run-at-a-time behaviour.
+	MaxRunning int               `yaml:"max_running,omitempty"`
+	EnvFile    string            `yaml:"env_file,omitempty"`
+	Env        map[string]string `yaml:"env,omitempty"`
+	Stages     []Stage           `yaml:"stages"`
 }
 
 // Schedule fires a run every Interval. Jitter adds a random [0, jitter) delay
@@ -84,7 +87,7 @@ type Schedule struct {
 
 // Events opts a pipeline in to being started by external events (HTTP
 // trigger or `stagehand trigger`). Each accepted event queues one run; runs
-// start one at a time in arrival order.
+// start in arrival order, up to the pipeline's max_running at once.
 type Events struct {
 	// MaxQueued bounds how many events may wait. Beyond it a trigger is
 	// refused (nothing stored), so a burst cannot pile up unbounded work.
@@ -93,6 +96,18 @@ type Events struct {
 
 // MaxEventQueue is the largest allowed events.max_queued.
 const MaxEventQueue = 10000
+
+// MaxRunningLimit is the largest allowed max_running.
+const MaxRunningLimit = 64
+
+// RunLimit is how many runs of the pipeline may be running at once: its
+// max_running, or 1 when unset.
+func (s Spec) RunLimit() int {
+	if s.MaxRunning < 1 {
+		return 1
+	}
+	return s.MaxRunning
+}
 
 // Stage is one node of the DAG. Exactly one of Cmd (shell) or Agent is set.
 type Stage struct {
@@ -197,6 +212,9 @@ func (s Spec) Validate() error {
 	}
 	if s.Events != nil && (s.Events.MaxQueued < 1 || s.Events.MaxQueued > MaxEventQueue) {
 		add("events.max_queued %d must be between 1 and %d", s.Events.MaxQueued, MaxEventQueue)
+	}
+	if s.MaxRunning < 0 || s.MaxRunning > MaxRunningLimit {
+		add("max_running %d must be between 1 and %d (0 means 1)", s.MaxRunning, MaxRunningLimit)
 	}
 	if len(s.Stages) == 0 {
 		add("stages: at least one stage is required")

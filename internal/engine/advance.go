@@ -18,8 +18,11 @@ import (
 
 // advance moves one running run forward: fold finished attempts, honour a
 // cancel request, start ready stages, and settle the run once nothing runs.
-// It reports whether the run is still running.
-func (e *Engine) advance(ctx context.Context, run store.Run) (bool, error) {
+// With start false it launches nothing: it still folds finished attempts and
+// honours a cancel request for stages this engine started, and leaves pending
+// stages to a later pass that may start them. It reports whether the run is
+// still running.
+func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, error) {
 	sp, err := spec.Load(run.SpecYAML)
 	if err != nil {
 		return false, e.Store.FinishRun(ctx, run.ID, store.RunFailed, "", "stored spec no longer loads: "+err.Error(), e.now())
@@ -151,6 +154,13 @@ func (e *Engine) advance(ctx context.Context, run store.Run) (bool, error) {
 		if st.LimitedUntil != nil && e.now().Before(*st.LimitedUntil) {
 			// Waiting out a short usage limit: take no slot, and keep the
 			// run open until the limit ends.
+			waiting = true
+			continue
+		}
+		if !start {
+			// Not ours to launch: the stage can still run, so the run stays
+			// open for a pass that may start it. A run with nothing running
+			// and nothing that can run settles below as usual.
 			waiting = true
 			continue
 		}
@@ -531,13 +541,13 @@ func (e *Engine) schedule(ctx context.Context) error {
 		if err != nil || sp.Schedule == nil {
 			continue
 		}
-		active, err := e.Store.HasActiveRun(ctx, p.Name)
+		running, scheduled, err := e.Store.RunSlots(ctx, p.Name)
 		if err != nil {
 			errs = append(errs, err)
 			continue
 		}
-		if active {
-			continue // fire as soon as the active run settles
+		if !scheduleCanFire(sp, p, running, scheduled, now) {
+			continue // fire once a scheduled run settles and a slot is free
 		}
 		if sp.Events != nil {
 			ev, err := e.Store.OldestQueuedEvent(ctx, p.Name)
@@ -554,21 +564,20 @@ func (e *Engine) schedule(ctx context.Context) error {
 			errs = append(errs, err)
 			continue
 		}
-		next := NextDue(*sp.Schedule, now, e.Jitter)
+		// The slot is recorded only if the pipeline is still as read here
+		// (same spec and source directory, same due time, enabled), and the
+		// due time moves only with the run or skip that records it: losing a
+		// race to a replacement, a disable or another start changes nothing.
+		slot := store.DueSlot{Due: *p.NextDueAt, Next: NextDue(*sp.Schedule, now, e.Jitter)}
 		if until != nil {
 			// A usage limit still holds: record the slot as skipped,
 			// without starting anything, and move on to the next slot in
 			// the same transaction, so a slot is never recorded twice.
-			if _, err := e.skipRun(ctx, p, sp, "schedule", *until, next); err != nil {
-				errs = append(errs, err)
-			}
-			continue
+			_, err = e.skipRun(ctx, p, sp, *until, slot)
+		} else {
+			_, err = e.scheduleRun(ctx, p, sp, slot)
 		}
-		if _, err := e.createRun(ctx, p, sp, "schedule"); err != nil && !errors.Is(err, store.ErrActiveRun) {
-			errs = append(errs, err)
-			continue
-		}
-		if err := e.Store.SetNextDue(ctx, p.Name, &next); err != nil {
+		if err != nil && !errors.Is(err, store.ErrActiveRun) && !errors.Is(err, store.ErrStale) {
 			errs = append(errs, err)
 		}
 	}

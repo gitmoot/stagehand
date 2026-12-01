@@ -409,7 +409,7 @@ func (a *app) status(ctx context.Context, args []string) error {
 
 func (a *app) printStatusTable(st engine.Status) error {
 	tw := tabwriter.NewWriter(a.stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "PIPELINE\tENABLED\tSCHEDULE\tNEXT RUN\tLAST RUN\tSTATE\tCOST")
+	fmt.Fprintln(tw, "PIPELINE\tENABLED\tSCHEDULE\tNEXT RUN\tRUNNING\tLAST RUN\tSTATE\tCOST")
 	for _, p := range st.Pipelines {
 		sched := "manual"
 		if p.Schedule != nil {
@@ -424,7 +424,8 @@ func (a *app) printStatusTable(st engine.Status) error {
 		if p.LimitedUntil != nil {
 			state += " (usage limit until " + timeText(p.LimitedUntil) + ")"
 		}
-		fmt.Fprintf(tw, "%s\t%v\t%s\t%s\t%s\t%s\t%s\n", p.Name, p.Enabled, sched, timeText(p.NextDueAt), last, state, cost)
+		running := fmt.Sprintf("%d/%d", len(p.ActiveRunIDs), p.MaxRunning)
+		fmt.Fprintf(tw, "%s\t%v\t%s\t%s\t%s\t%s\t%s\t%s\n", p.Name, p.Enabled, sched, timeText(p.NextDueAt), running, last, state, cost)
 	}
 	return tw.Flush()
 }

@@ -24,7 +24,12 @@ type PipelineStatus struct {
 	Enabled     bool           `json:"enabled"`
 	Schedule    *spec.Schedule `json:"schedule,omitempty"`
 	NextDueAt   *time.Time     `json:"next_due_at"`
-	ActiveRunID *int64         `json:"active_run_id"`
+	// ActiveRunID is the oldest running run, kept for readers written when a
+	// pipeline had at most one; ActiveRunIDs lists every running run.
+	ActiveRunID  *int64  `json:"active_run_id"`
+	ActiveRunIDs []int64 `json:"active_run_ids"`
+	// MaxRunning is how many runs may be running at once (#55).
+	MaxRunning int `json:"max_running"`
 	// Events is set when the pipeline accepts events.
 	Events       *spec.Events `json:"events,omitempty"`
 	QueuedEvents int          `json:"queued_events"`
@@ -135,6 +140,7 @@ func (e *Engine) Status(ctx context.Context, version string) (Status, error) {
 			ps.Error = err.Error()
 		} else {
 			ps.Description, ps.Schedule, ps.Events = sp.Description, sp.Schedule, sp.Events
+			ps.MaxRunning = sp.RunLimit()
 		}
 		last, err := e.Store.LastRun(ctx, p.Name)
 		if err != nil {
@@ -150,12 +156,11 @@ func (e *Engine) Status(ctx context.Context, version string) (Status, error) {
 		if ps.QueuedEvents, err = e.Store.QueuedEventCount(ctx, p.Name); err != nil {
 			return Status{}, err
 		}
-		active, err := e.Store.ActiveRunID(ctx, p.Name)
-		if err != nil {
+		if ps.ActiveRunIDs, err = e.Store.ActiveRunIDs(ctx, p.Name); err != nil {
 			return Status{}, err
 		}
-		if active != 0 {
-			ps.ActiveRunID = &active
+		if len(ps.ActiveRunIDs) > 0 {
+			ps.ActiveRunID = &ps.ActiveRunIDs[0]
 		}
 		until, err := e.Store.PipelineLimitedUntil(ctx, p.Name)
 		if err != nil {

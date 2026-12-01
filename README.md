@@ -55,6 +55,7 @@ stages:
 | `schedule.jitter` | Random extra delay before each due time, from 0 up to (not including) `jitter`. Must be smaller than `interval` |
 | `schedule.at` | RFC 3339 time. Due times become `at + k*interval` |
 | `events.max_queued` | Opt in to event triggers; at most this many events wait (see [Starting pipelines from events](#starting-pipelines-from-events)) |
+| `max_running` | How many runs of this pipeline may be running at once, 1 to 64 (default 1; see "Runs at once" under [How a run works](#how-a-run-works)) |
 | `env_file` | Absolute path to a `KEY=VALUE` file of secrets. It must be private (mode `0600`) |
 | `env` | Non-secret default values |
 | `stages` | The stages |
@@ -183,6 +184,11 @@ agent:
   across all pipelines of the runner. Set it no higher than the instance's `-max-vms`; sandboxd
   refuses a VM beyond that, and the stage fails. Agent stages that become ready while every slot
   is taken wait as `pending` and start when one frees; their time limit starts only then.
+  This limit is shared with `max_running`: three runs of a pipeline with `max_running: 3` run
+  their agent stages three at a time only if `max_parallel` is at least 3, which in turn needs the
+  sandboxd instance started with `-max-vms 3` or more (and a model gateway behind it that can take
+  three sessions). With a lower `max_parallel`, the extra stages wait here for a slot; a
+  `max_parallel` above `-max-vms` does not queue but makes sandboxd refuse the VM, failing the stage.
 - **One gateway, many attempts:** an instance has a single host port, and every VM of it reaches
   that port. The runner listens there while any agent stage runs, and gives each attempt its own
   random token. A call is forwarded only while its attempt runs, so one attempt cannot use
@@ -250,8 +256,13 @@ Unit files and an example config are in [`deploy/`](deploy/).
     duration from `0` to `30m`; `0` means the default `2m`).
 - **Spec snapshot:** each run keeps the spec it started with. Editing or replacing the pipeline
   never changes a run that is already in progress.
-- **One run at a time:** a pipeline has at most one running run. A schedule that comes due while
-  a run is still going fires as soon as that run ends. Missed slots become a single run.
+- **Runs at once:** by default a pipeline has at most one running run. Set `max_running: N` to
+  let up to N runs of it run at the same time; queued events then start N at a time. Schedules
+  keep coalescing: a schedule never starts a second scheduled run while one is running, so a
+  schedule that comes due meanwhile fires once that run ends and a slot is free, and missed slots
+  become a single run. Each run has its own work directory; stages of different runs share only
+  the executor limits (see `max_parallel` above for agent stages). Shell stages of concurrent runs
+  must not compete for the same files, ports or other machine-wide resources.
 - **Crash recovery:** if stagehand stops or crashes during a stage, the next start marks that
   attempt `interrupted` and parks the run. It never retries the stage on its own, because a
   half-done stage may have side effects. A shell stage's command is held until its process group
@@ -306,8 +317,8 @@ stages:
 ```
 
 **How events run**
-- Runs start in arrival order. A pipeline still has at most one running run at a time, and agent
-  stages still share the sandbox one at a time.
+- Runs start in arrival order, at most `max_running` at once (default 1). Agent stages still
+  share the sandbox `max_parallel` at a time.
 - When `max_queued` events are already waiting, a new trigger is refused and nothing is stored, so
   the caller knows to retry. Accepted events are never lost or run twice.
 - A disabled pipeline refuses events; its queued events wait until it is enabled again.
@@ -376,7 +387,9 @@ stagehand trigger deck-review --event-id msg-123 --payload-file mail.eml [--cont
 - Needs no signature: whoever can run it can already read the home.
 - `--wait` waits for the event's run and exits non-zero unless it succeeded. If no `serve` is
   running, it runs its own pipeline's queued events itself (in order, up to and including this
-  one) and returns as soon as this event's run ends.
+  one) and returns once those runs have ended. Newer events and other runs are left for `serve`
+  or a later command; if the pipeline is at `max_running`, it runs only the oldest running run
+  until a slot frees.
 
 Related commands:
 
@@ -473,6 +486,8 @@ version
       "schedule": {"interval": "24h", "jitter": "10m"},
       "next_due_at": "2026-11-04T03:04:12Z",
       "active_run_id": null,
+      "active_run_ids": [],
+      "max_running": 1,
       "queued_events": 0,
       "last_run": {
         "id": 12, "trigger": "schedule", "state": "succeeded",
@@ -484,6 +499,11 @@ version
   ]
 }
 ```
+
+`active_run_ids` lists every running run of the pipeline, oldest first, and `max_running` is how
+many may run at once. `active_run_id` is the first of `active_run_ids` (or `null`), kept for
+readers written before a pipeline could have several. The plain `stagehand status` table shows the
+same as `RUNNING`, for example `2/3`.
 
 The status listener accepts only loopback addresses. Put an authenticating proxy in front of it
 if anything off the host should read it.
@@ -518,15 +538,20 @@ WantedBy=multi-user.target
 
 ### Upgrading and rolling back
 
-1. Check that nothing is running: `stagehand status --json` shows `active_run_id: null` for every pipeline.
-2. Put the new binary next to the old one, then `mv` it over `/usr/local/bin/stagehand`. Renaming
+1. Check that nothing is running: `stagehand status --json` shows `active_run_id: null` for every
+   pipeline (and, from the version that added it, `active_run_ids: []`).
+2. `systemctl stop stagehand`, then copy `$STAGEHAND_HOME/stagehand.db` somewhere safe. This copy is
+   the rollback.
+3. Put the new binary next to the old one, then `mv` it over `/usr/local/bin/stagehand`. Renaming
    on the same filesystem is atomic and avoids "text file busy".
-3. `systemctl restart stagehand`, then check `stagehand version` and `GET /status`.
+4. `systemctl start stagehand`, then check `stagehand version` and `GET /status`.
 
 To roll back, do the same with the previous binary. The database only gets new migrations: an older
 binary refuses a newer schema rather than misreading it (`database schema version N is newer than
 this binary supports`). Rolling back across a schema change therefore needs the database file
-backed up before the upgrade.
+backed up before the upgrade. Restoring that backup is the supported rollback: an older binary also
+rejects specs and run snapshots that use a key it does not know (such as `max_running`), so a
+schema-only downgrade is not enough once a pipeline uses a new key.
 
 The sandbox tunnel (`deploy/stagehand-hetzner2-tunnel.service`) reconnects on its own after a
 network drop. Before each connection, `stagehand tunnel-clear-stale` ends a session on the far side

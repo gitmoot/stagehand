@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"strings"
 	"time"
 )
 
@@ -178,20 +177,25 @@ func (s *Store) OldestQueuedEvent(ctx context.Context, pipeline string) (*Event,
 }
 
 // CreateEventRun creates a run for a queued event and marks the event
-// started, atomically. It fails with ErrActiveRun if the pipeline has a
-// running run, and with ErrNotFound if the event is no longer queued.
+// started, atomically. It fails with ErrStale if the pipeline was disabled or
+// replaced after r was built from it (the event stays queued for the next
+// pass), with ErrActiveRun if the pipeline has no free run slot (see
+// checkRunSlot), and with ErrNotFound if the event is no longer queued.
 func (s *Store) CreateEventRun(ctx context.Context, r Run, stageIDs []string, eventID int64) (int64, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
 	defer tx.Rollback()
+	if err := checkRegistration(ctx, tx, r); err != nil {
+		return 0, err
+	}
+	if err := checkRunSlot(ctx, tx, r.Pipeline, r.Trigger); err != nil {
+		return 0, err
+	}
 	res, err := tx.ExecContext(ctx, `INSERT INTO runs (pipeline, trigger, spec_yaml, spec_hash, source_dir, state, created_at, event_id) VALUES (?,?,?,?,?,?,?,?)`,
 		r.Pipeline, r.Trigger, r.SpecYAML, r.SpecHash, r.SourceDir, RunRunning, fmtTime(r.CreatedAt), eventID)
 	if err != nil {
-		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
-			return 0, fmt.Errorf("pipeline %q: %w", r.Pipeline, ErrActiveRun)
-		}
 		return 0, err
 	}
 	id, err := res.LastInsertId()

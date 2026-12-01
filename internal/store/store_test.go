@@ -3,8 +3,10 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -37,6 +39,224 @@ func TestOpenUpgradesAnExistingVersion1Home(t *testing.T) {
 	defer s.Close()
 	if _, err := s.PendingCleanups(context.Background()); err != nil {
 		t.Fatalf("pending cleanups on an upgraded home: %v", err)
+	}
+	// The upgrade also drops the one-running-run index (#55).
+	checkRunLimit(t, s)
+}
+
+// A fresh home enforces max_running on every way a run becomes running.
+func TestRunLimitHoldsForNewEventAndResumedRuns(t *testing.T) {
+	s, err := Open(context.Background(), filepath.Join(t.TempDir(), "stagehand.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	checkRunLimit(t, s)
+}
+
+// checkRunLimit fills a max_running of 2 with a new run and an event run,
+// then shows a third run, event run and resume are each refused until one
+// settles; a cap lowered by a pipeline replacement applies to the very next
+// admission; and schedules coalesce inside the admission transaction.
+func checkRunLimit(t *testing.T, s *Store) {
+	t.Helper()
+	ctx := context.Background()
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	if err := s.InsertPipeline(ctx, Pipeline{Name: "p", SpecYAML: []byte("x"), SpecHash: "h", SourceDir: "/", Enabled: true, CreatedAt: base, UpdatedAt: base, MaxRunning: 2}); err != nil {
+		t.Fatal(err)
+	}
+	setCap := func(n int) {
+		t.Helper()
+		p, err := s.GetPipeline(ctx, "p")
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.MaxRunning = n
+		if err := s.UpdatePipeline(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := Run{Pipeline: "p", Trigger: "manual", SpecYAML: []byte("x"), SpecHash: "h", SourceDir: "/", CreatedAt: base}
+	first, err := s.CreateRun(ctx, r, []string{"a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var events []Event
+	for _, key := range []string{"k1", "k2"} {
+		ev, _, err := s.InsertEvent(ctx, Event{Pipeline: "p", Key: key, Source: "http", ReceivedAt: base, PayloadPath: "/" + key}, 5, func() error { return nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		events = append(events, ev)
+	}
+	er := r
+	er.Trigger = "event"
+	if _, err := s.CreateEventRun(ctx, er, []string{"a"}, events[0].ID); err != nil {
+		t.Fatalf("event run in the second slot: %v", err)
+	}
+	if _, err := s.CreateRun(ctx, r, []string{"a"}); !errors.Is(err, ErrActiveRun) {
+		t.Fatalf("third run under max_running 2: %v; want ErrActiveRun", err)
+	}
+	if _, err := s.CreateEventRun(ctx, er, []string{"a"}, events[1].ID); !errors.Is(err, ErrActiveRun) {
+		t.Fatalf("third event run under max_running 2: %v; want ErrActiveRun", err)
+	}
+	if ev, err := s.OldestQueuedEvent(ctx, "p"); err != nil || ev == nil || ev.ID != events[1].ID {
+		t.Fatalf("refused event %+v, %v; want it still queued", ev, err)
+	}
+	if ids, err := s.ActiveRunIDs(ctx, "p"); err != nil || len(ids) != 2 || ids[0] != first {
+		t.Fatalf("active runs %v, %v; want two, oldest %d first", ids, err, first)
+	}
+	if err := s.FinishRun(ctx, first, RunFailed, "a", "boom", base); err != nil {
+		t.Fatal(err)
+	}
+	// A replacement lowering the cap to 1 holds at once: one run is still
+	// running, so the freed slot is gone.
+	setCap(1)
+	if _, err := s.CreateRun(ctx, r, []string{"a"}); !errors.Is(err, ErrActiveRun) {
+		t.Fatalf("run after the cap dropped to 1: %v; want ErrActiveRun", err)
+	}
+	setCap(2)
+	third, err := s.CreateRun(ctx, r, []string{"a"})
+	if err != nil {
+		t.Fatalf("run in a freed slot: %v", err)
+	}
+	if err := s.ResumeRun(ctx, first, []string{"a"}); !errors.Is(err, ErrActiveRun) {
+		t.Fatalf("resume into a full pipeline: %v; want ErrActiveRun", err)
+	}
+	if err := s.FinishRun(ctx, third, RunCancelled, "", "", base); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ResumeRun(ctx, first, []string{"a"}); err != nil {
+		t.Fatalf("resume into a freed slot: %v", err)
+	}
+}
+
+// A scheduled run is admitted only beside no other running scheduled run,
+// whatever the free slots, for a new run and a resume alike; and a refused
+// scheduled run leaves the pipeline's next due time where it was, so the
+// slot is not lost.
+func TestScheduledRunsCoalesceInsideTheAdmissionTransaction(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(ctx, filepath.Join(t.TempDir(), "stagehand.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	if err := s.InsertPipeline(ctx, Pipeline{Name: "p", SpecYAML: []byte("x"), SpecHash: "h", SourceDir: "/", Enabled: true, NextDueAt: &base, CreatedAt: base, UpdatedAt: base, MaxRunning: 3}); err != nil {
+		t.Fatal(err)
+	}
+	sr := Run{Pipeline: "p", Trigger: "schedule", SpecYAML: []byte("x"), SpecHash: "h", SourceDir: "/", CreatedAt: base}
+	next := base.Add(time.Hour)
+	old, err := s.CreateScheduledRun(ctx, sr, []string{"a"}, DueSlot{Due: base, Next: next})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dueAt := func() time.Time {
+		t.Helper()
+		p, err := s.GetPipeline(ctx, "p")
+		if err != nil || p.NextDueAt == nil {
+			t.Fatalf("pipeline %+v, %v", p, err)
+		}
+		return *p.NextDueAt
+	}
+	if !dueAt().Equal(next) {
+		t.Fatalf("next due %v after the scheduled run; want %v", dueAt(), next)
+	}
+	if err := s.FinishRun(ctx, old, RunFailed, "a", "boom", base); err != nil {
+		t.Fatal(err)
+	}
+	later := next.Add(time.Hour)
+	if _, err := s.CreateScheduledRun(ctx, sr, []string{"a"}, DueSlot{Due: next, Next: later}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateScheduledRun(ctx, sr, []string{"a"}, DueSlot{Due: later, Next: later.Add(time.Hour)}); !errors.Is(err, ErrActiveRun) {
+		t.Fatalf("second scheduled run with free slots: %v; want ErrActiveRun", err)
+	}
+	if !dueAt().Equal(later) {
+		t.Fatalf("a refused scheduled run moved next due to %v; want %v", dueAt(), later)
+	}
+	if err := s.ResumeRun(ctx, old, []string{"a"}); !errors.Is(err, ErrActiveRun) || strings.Contains(err.Error(), "max_running") {
+		t.Fatalf("resumed scheduled run beside a running one: %v; want ErrActiveRun naming the scheduled run, not the cap", err)
+	}
+	mr := sr
+	mr.Trigger = "manual"
+	if _, err := s.CreateRun(ctx, mr, []string{"a"}); err != nil {
+		t.Fatalf("manual run beside the scheduled one: %v", err)
+	}
+	if _, err := s.CreateRun(ctx, sr, []string{"a"}); err == nil {
+		t.Fatal("CreateRun took a scheduled run without its slot; want an error")
+	}
+}
+
+// A run is admitted only from the registration it was built from: a
+// scheduler pass whose pipeline was replaced (new spec, or the same spec from
+// another source directory), rescheduled or disabled in between records
+// neither run nor skip and leaves the due time alone; an event run built from
+// a replaced or disabled registration is refused and its event stays queued.
+func TestStaleRegistrationAdmitsNothing(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(ctx, filepath.Join(t.TempDir(), "stagehand.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	due := base.Add(time.Hour)
+	if err := s.InsertPipeline(ctx, Pipeline{Name: "p", SpecYAML: []byte("y"), SpecHash: "h2", SourceDir: "/new", Enabled: true, NextDueAt: &due, CreatedAt: base, UpdatedAt: base, MaxRunning: 3}); err != nil {
+		t.Fatal(err)
+	}
+	current := Run{Pipeline: "p", Trigger: "schedule", SpecYAML: []byte("y"), SpecHash: "h2", SourceDir: "/new", CreatedAt: base}
+	oldSpec, oldDir := current, current
+	oldSpec.SpecYAML, oldSpec.SpecHash = []byte("x"), "h"
+	oldDir.SourceDir = "/old"
+	tomorrow := base.Add(24 * time.Hour)
+	for name, c := range map[string]struct {
+		r    Run
+		slot DueSlot
+	}{
+		"old spec":     {oldSpec, DueSlot{Due: due, Next: tomorrow}},
+		"old dir":      {oldDir, DueSlot{Due: due, Next: tomorrow}},
+		"old due time": {current, DueSlot{Due: base, Next: tomorrow}},
+	} {
+		if _, err := s.CreateScheduledRun(ctx, c.r, []string{"a"}, c.slot); !errors.Is(err, ErrStale) {
+			t.Errorf("%s: run %v; want ErrStale", name, err)
+		}
+		if _, err := s.CreateSkippedRun(ctx, c.r, []string{"a"}, tomorrow, c.slot); !errors.Is(err, ErrStale) {
+			t.Errorf("%s: skip %v; want ErrStale", name, err)
+		}
+	}
+	p, err := s.GetPipeline(ctx, "p")
+	if err != nil || p.NextDueAt == nil || !p.NextDueAt.Equal(due) {
+		t.Fatalf("pipeline %+v, %v; want next due still %v", p, err, due)
+	}
+	if runs, err := s.ListRuns(ctx, "p", 10); err != nil || len(runs) != 0 {
+		t.Fatalf("runs %+v, %v; want none", runs, err)
+	}
+	ev, _, err := s.InsertEvent(ctx, Event{Pipeline: "p", Key: "k", Source: "http", ReceivedAt: base, PayloadPath: "/k"}, 5, func() error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, r := range map[string]Run{"old spec": oldSpec, "old dir": oldDir} {
+		r.Trigger = "event"
+		if _, err := s.CreateEventRun(ctx, r, []string{"a"}, ev.ID); !errors.Is(err, ErrStale) {
+			t.Errorf("event run from the %s: %v; want ErrStale", name, err)
+		}
+	}
+	p.Enabled = false
+	if err := s.UpdatePipeline(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateScheduledRun(ctx, current, []string{"a"}, DueSlot{Due: due, Next: tomorrow}); !errors.Is(err, ErrStale) {
+		t.Errorf("scheduled run after a disable: %v; want ErrStale", err)
+	}
+	er := current
+	er.Trigger = "event"
+	if _, err := s.CreateEventRun(ctx, er, []string{"a"}, ev.ID); !errors.Is(err, ErrStale) {
+		t.Errorf("event run after a disable: %v; want ErrStale", err)
+	}
+	if q, err := s.OldestQueuedEvent(ctx, "p"); err != nil || q == nil || q.ID != ev.ID {
+		t.Errorf("event %+v, %v; want it still queued", q, err)
 	}
 }
 
@@ -79,21 +299,23 @@ func TestSkippedRunsAndPipelineLimitedUntil(t *testing.T) {
 	}
 	defer s.Close()
 	base := time.Date(2026, 11, 3, 10, 0, 0, 0, time.UTC)
-	if err := s.InsertPipeline(ctx, Pipeline{Name: "p", SpecYAML: []byte("x"), SpecHash: "h", SourceDir: "/", CreatedAt: base, UpdatedAt: base}); err != nil {
+	if err := s.InsertPipeline(ctx, Pipeline{Name: "p", SpecYAML: []byte("x"), SpecHash: "h", SourceDir: "/", Enabled: true, NextDueAt: &base, CreatedAt: base, UpdatedAt: base}); err != nil {
 		t.Fatal(err)
 	}
 	r := Run{Pipeline: "p", Trigger: "schedule", SpecYAML: []byte("x"), SpecHash: "h", SourceDir: "/", CreatedAt: base}
-	if _, err := s.CreateRun(ctx, r, []string{"a"}); err != nil {
+	if _, err := s.CreateScheduledRun(ctx, r, []string{"a"}, DueSlot{Due: base, Next: base}); err != nil {
 		t.Fatal(err)
 	}
 	later := base.Add(time.Hour + 500*time.Millisecond)
 	earlier := base.Add(time.Hour)
+	due := base
 	for i, until := range []time.Time{later, earlier} {
 		next := base.Add(time.Duration(i+1) * time.Hour)
-		id, err := s.CreateSkippedRun(ctx, r, []string{"a"}, until, next)
+		id, err := s.CreateSkippedRun(ctx, r, []string{"a"}, until, DueSlot{Due: due, Next: next})
 		if err != nil {
 			t.Fatalf("skipped run beside a running one: %v", err)
 		}
+		due = next
 		got, err := s.GetRun(ctx, id)
 		if err != nil || got.State != RunSkipped || got.HaltReason != UsageLimitReason(until) || got.LimitedUntil == nil ||
 			!got.LimitedUntil.Equal(until) || got.FinishedAt == nil {
@@ -123,7 +345,7 @@ func TestSkippedRunIsNotRecordedWhenNextDueFails(t *testing.T) {
 	defer s.Close()
 	base := time.Date(2026, 11, 3, 10, 0, 0, 0, time.UTC)
 	r := Run{Pipeline: "gone", Trigger: "schedule", SpecYAML: []byte("x"), SpecHash: "h", SourceDir: "/", CreatedAt: base}
-	if _, err := s.CreateSkippedRun(ctx, r, []string{"a"}, base.Add(time.Hour), base.Add(time.Hour)); err == nil {
+	if _, err := s.CreateSkippedRun(ctx, r, []string{"a"}, base.Add(time.Hour), DueSlot{Due: base, Next: base.Add(time.Hour)}); err == nil {
 		t.Fatal("recorded a skipped slot for a pipeline whose next due time cannot be written")
 	}
 	if runs, err := s.ListRuns(ctx, "gone", 10); err != nil || len(runs) != 0 {
