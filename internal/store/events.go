@@ -177,23 +177,18 @@ func (s *Store) OldestQueuedEvent(ctx context.Context, pipeline string) (*Event,
 }
 
 // CreateEventRun creates a run for a queued event and marks the event
-// started, atomically. It fails with ErrActiveRun if the pipeline has no free
-// run slot (see checkRunSlot), and with ErrNotFound if the event is no longer
-// queued.
+// started, atomically. It fails with ErrStale if the pipeline was disabled or
+// replaced after r was built from it (the event stays queued for the next
+// pass), with ErrActiveRun if the pipeline has no free run slot (see
+// checkRunSlot), and with ErrNotFound if the event is no longer queued.
 func (s *Store) CreateEventRun(ctx context.Context, r Run, stageIDs []string, eventID int64) (int64, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
 	defer tx.Rollback()
-	// A disable committed after the dispatcher read the pipeline leaves the
-	// rest of its queue waiting.
-	var enabled bool
-	if err := tx.QueryRowContext(ctx, `SELECT enabled FROM pipelines WHERE name=?`, r.Pipeline).Scan(&enabled); err != nil && !errors.Is(err, sql.ErrNoRows) {
+	if err := checkRegistration(ctx, tx, r); err != nil {
 		return 0, err
-	}
-	if !enabled {
-		return 0, fmt.Errorf("pipeline %q: %w", r.Pipeline, ErrDisabled)
 	}
 	if err := checkRunSlot(ctx, tx, r.Pipeline, r.Trigger); err != nil {
 		return 0, err

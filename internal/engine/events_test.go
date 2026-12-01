@@ -178,12 +178,13 @@ func TestMaxRunningRunsEventsConcurrentlyUpToTheLimit(t *testing.T) {
 }
 
 // A standalone trigger --wait (no serve) dispatches only its own event and
-// older ones, and advances only its run and older runs: with free slots it
-// must neither start newer events nor run a newer manual run, and then wait
-// for them before returning (#55 review).
-func TestWaitingForAnEventLeavesNewerWorkAlone(t *testing.T) {
+// older ones, and once its event has a run advances only that run: with free
+// slots it must neither start newer events nor run other runs of the
+// pipeline (here a manual run created before it and one after it), and then
+// wait for them before returning (#55 review).
+func TestWaitingForAnEventLeavesOtherWorkAlone(t *testing.T) {
 	h := newHarness(t, nil)
-	h.add("name: ev\nmax_running: 3\nevents: {max_queued: 10}\nstages:\n  - {id: a, cmd: x}\n", true)
+	h.add("name: ev\nmax_running: 4\nevents: {max_queued: 10}\nstages:\n  - {id: a, cmd: x}\n", true)
 	var ids []int64
 	for range 3 {
 		res, err := h.trigger("", "x")
@@ -194,11 +195,11 @@ func TestWaitingForAnEventLeavesNewerWorkAlone(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	// The awaited event is admitted, then a manual run arrives behind it.
+	before := h.start("ev")
 	if err := h.eng.startEvents(ctx, "ev", false, ids[0]); err != nil {
 		t.Fatal(err)
 	}
-	manual := h.start("ev")
+	after := h.start("ev")
 	settled := func(ctx context.Context) bool {
 		ev, err := h.eng.Store.GetEvent(ctx, ids[0])
 		if err != nil || ev.State != store.EventStarted {
@@ -218,8 +219,13 @@ func TestWaitingForAnEventLeavesNewerWorkAlone(t *testing.T) {
 			t.Errorf("newer event %d %+v, %v; want it left queued", id, ev, err)
 		}
 	}
-	if r, err := h.eng.Store.GetRun(ctx, manual); err != nil || r.State != store.RunRunning || h.ex.callCount("a") != 1 {
-		t.Errorf("newer manual run %+v, %v, %d executions; want it untouched and only the awaited stage run", r, err, h.ex.callCount("a"))
+	for _, id := range []int64{before, after} {
+		if r, err := h.eng.Store.GetRun(ctx, id); err != nil || r.State != store.RunRunning {
+			t.Errorf("manual run %+v, %v; want it untouched", r, err)
+		}
+	}
+	if n := h.ex.callCount("a"); n != 1 {
+		t.Errorf("%d stage executions; want only the awaited run's", n)
 	}
 }
 
@@ -474,7 +480,7 @@ func TestPayloadDeletedAtTheMomentTheRunSucceeds(t *testing.T) {
 	}
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		busy, err := h.eng.advanceAll(ctx, nil, "", 0)
+		busy, err := h.eng.advanceAll(ctx, nil, "")
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -63,12 +63,10 @@ var (
 	// ErrActiveRun is returned when a pipeline has no free run slot for a
 	// new or resumed run; the wrapping error says why.
 	ErrActiveRun = errors.New("pipeline has no free run slot")
-	// ErrSlotMoved is returned when a scheduled slot changed (a new spec, a
-	// new due time, or a disable) before a run or skip could record it.
-	ErrSlotMoved = errors.New("the scheduled slot changed before it was recorded")
-	// ErrDisabled is returned when an event run is admitted for a pipeline
-	// that is disabled (or gone).
-	ErrDisabled = errors.New("pipeline is disabled")
+	// ErrStale is returned when a run would be admitted from a pipeline
+	// registration that changed after the caller read it: replaced (spec
+	// or source directory), disabled, or, for a scheduled slot, rescheduled.
+	ErrStale = errors.New("the pipeline changed after it was read")
 	// ErrSkippedRun is returned when resuming a run a usage limit skipped.
 	ErrSkippedRun = errors.New("a usage limit skipped this run; a skipped run is not resumable, and the pipeline's next slot runs as usual")
 )
@@ -321,12 +319,6 @@ func (s *Store) UpdatePipeline(ctx context.Context, p Pipeline) error {
 	return expectOne(res, err, "pipeline "+p.Name)
 }
 
-// SetNextDue sets only the next due time.
-func (s *Store) SetNextDue(ctx context.Context, name string, next *time.Time) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE pipelines SET next_due_at=? WHERE name=?`, fmtTimePtr(next), name)
-	return expectOne(res, err, "pipeline "+name)
-}
-
 // GetPipeline returns one pipeline.
 func (s *Store) GetPipeline(ctx context.Context, name string) (Pipeline, error) {
 	p, err := scanPipeline(s.db.QueryRowContext(ctx, `SELECT `+pipelineCols+` FROM pipelines WHERE name=?`, name))
@@ -458,20 +450,18 @@ func scanRun(row interface{ Scan(...any) error }) (Run, error) {
 }
 
 // DueSlot is the scheduled slot a run or skip consumes, as the scheduler
-// read it: the transaction records it only while the pipeline is still
-// enabled, still has spec SpecHash and is still due at Due, and then moves
-// the next due time to Next.
+// read it: Due is the next due time it saw, Next the one after.
 type DueSlot struct {
-	Due      time.Time
-	SpecHash string
-	Next     time.Time
+	Due  time.Time
+	Next time.Time
 }
 
-// consumeSlot moves the pipeline's next due time past slot, or fails with
-// ErrSlotMoved if the pipeline no longer matches what the scheduler read.
-func consumeSlot(ctx context.Context, tx *sql.Tx, pipeline string, slot DueSlot) error {
-	res, err := tx.ExecContext(ctx, `UPDATE pipelines SET next_due_at=? WHERE name=? AND enabled AND spec_hash=? AND next_due_at=?`,
-		fmtTime(slot.Next), pipeline, slot.SpecHash, fmtTime(slot.Due))
+// consumeSlot moves the pipeline's next due time from slot.Due to
+// slot.Next, but only while the pipeline is still enabled and registered as
+// r was built from (see checkRegistration); otherwise it fails with ErrStale.
+func consumeSlot(ctx context.Context, tx *sql.Tx, r Run, slot DueSlot) error {
+	res, err := tx.ExecContext(ctx, `UPDATE pipelines SET next_due_at=? WHERE name=? AND enabled AND spec_hash=? AND source_dir=? AND next_due_at=?`,
+		fmtTime(slot.Next), r.Pipeline, r.SpecHash, r.SourceDir, fmtTime(slot.Due))
 	if err != nil {
 		return err
 	}
@@ -479,7 +469,22 @@ func consumeSlot(ctx context.Context, tx *sql.Tx, pipeline string, slot DueSlot)
 		if err != nil {
 			return err
 		}
-		return fmt.Errorf("pipeline %q: %w", pipeline, ErrSlotMoved)
+		return fmt.Errorf("pipeline %q slot due %s: %w", r.Pipeline, fmtTime(slot.Due), ErrStale)
+	}
+	return nil
+}
+
+// checkRegistration fails with ErrStale unless the pipeline is enabled and
+// still registered with the spec and source directory r was built from, so
+// a run never starts from a replaced or disabled registration.
+func checkRegistration(ctx context.Context, tx *sql.Tx, r Run) error {
+	var n int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pipelines WHERE name=? AND enabled AND spec_hash=? AND source_dir=?`,
+		r.Pipeline, r.SpecHash, r.SourceDir).Scan(&n); err != nil {
+		return err
+	}
+	if n != 1 {
+		return fmt.Errorf("pipeline %q: %w", r.Pipeline, ErrStale)
 	}
 	return nil
 }
@@ -487,8 +492,8 @@ func consumeSlot(ctx context.Context, tx *sql.Tx, pipeline string, slot DueSlot)
 // CreateRun inserts a running run and one pending row per stage, atomically.
 // It fails with ErrActiveRun if the pipeline has no free run slot (see
 // checkRunSlot). A scheduled run passes its slot, which is consumed in the
-// same transaction (ErrSlotMoved if it changed), so a slot is consumed only
-// by a run it starts.
+// same transaction (ErrStale if the pipeline changed), so a slot is
+// consumed only by a run it starts.
 func (s *Store) CreateRun(ctx context.Context, r Run, stageIDs []string, slot *DueSlot) (int64, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -496,7 +501,7 @@ func (s *Store) CreateRun(ctx context.Context, r Run, stageIDs []string, slot *D
 	}
 	defer tx.Rollback()
 	if slot != nil {
-		if err := consumeSlot(ctx, tx, r.Pipeline, *slot); err != nil {
+		if err := consumeSlot(ctx, tx, r, *slot); err != nil {
 			return 0, err
 		}
 	}
@@ -552,16 +557,16 @@ func UsageLimitReason(until time.Time) string {
 
 // CreateSkippedRun records a scheduled slot that a usage limit skips before
 // it starts, and consumes the slot, in one transaction: the run and every
-// stage are skipped at once, and a slot is never recorded twice (nor a slot
-// that changed meanwhile: ErrSlotMoved). It never exists as running, so it
-// never takes one of the pipeline's running-run slots.
+// stage are skipped at once, and a slot is never recorded twice (nor from a
+// pipeline that changed meanwhile: ErrStale). It never exists as running,
+// so it never takes one of the pipeline's running-run slots.
 func (s *Store) CreateSkippedRun(ctx context.Context, r Run, stageIDs []string, until time.Time, slot DueSlot) (int64, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
 	defer tx.Rollback()
-	if err := consumeSlot(ctx, tx, r.Pipeline, slot); err != nil {
+	if err := consumeSlot(ctx, tx, r, slot); err != nil {
 		return 0, err
 	}
 	reason := UsageLimitReason(until)

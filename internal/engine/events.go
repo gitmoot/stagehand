@@ -187,7 +187,7 @@ func (e *Engine) startEvents(ctx context.Context, only string, yieldToSchedule b
 			continue
 		}
 		ids := stageIDs(sp)
-		for ; running < sp.RunLimit(); running++ {
+		for limit := sp.RunLimit(); running < limit; {
 			// Yield to an older due schedule only when this loop also runs
 			// schedules and the schedule can take a slot now; otherwise
 			// nothing would dispatch it and the events would wait for it.
@@ -198,14 +198,18 @@ func (e *Engine) startEvents(ctx context.Context, only string, yieldToSchedule b
 				Pipeline: p.Name, Trigger: "event", SpecYAML: p.SpecYAML, SpecHash: p.SpecHash,
 				SourceDir: p.SourceDir, CreatedAt: e.now(),
 			}, ids, ev.ID)
-			if errors.Is(err, store.ErrActiveRun) || errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrDisabled) {
-				break // lost a race, or the pipeline was disabled meanwhile
+			if errors.Is(err, store.ErrActiveRun) || errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrStale) {
+				break // lost a race, or the pipeline was replaced or disabled meanwhile
 			}
 			if err != nil {
 				errs = append(errs, err)
 				break
 			}
 			e.Log.Info("run created", "pipeline", p.Name, "run", id, "trigger", "event", "event", ev.ID, "key", ev.Key)
+			running++
+			if running >= limit {
+				break // no slot left; do not read the queue again
+			}
 			if ev, err = e.Store.OldestQueuedEvent(ctx, p.Name); err != nil || ev == nil || (through != 0 && ev.ID > through) {
 				if err != nil {
 					errs = append(errs, err)

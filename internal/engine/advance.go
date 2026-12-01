@@ -555,10 +555,10 @@ func (e *Engine) schedule(ctx context.Context) error {
 			continue
 		}
 		// The slot is recorded only if the pipeline is still as read here
-		// (same spec, same due time, enabled), and the due time moves only
-		// with the run or skip that records it: losing a race to a
-		// replacement, a disable or another start changes nothing.
-		slot := store.DueSlot{Due: *p.NextDueAt, SpecHash: p.SpecHash, Next: NextDue(*sp.Schedule, now, e.Jitter)}
+		// (same spec and source directory, same due time, enabled), and the
+		// due time moves only with the run or skip that records it: losing a
+		// race to a replacement, a disable or another start changes nothing.
+		slot := store.DueSlot{Due: *p.NextDueAt, Next: NextDue(*sp.Schedule, now, e.Jitter)}
 		if until != nil {
 			// A usage limit still holds: record the slot as skipped,
 			// without starting anything, and move on to the next slot in
@@ -567,7 +567,7 @@ func (e *Engine) schedule(ctx context.Context) error {
 		} else {
 			_, err = e.createRun(ctx, p, sp, "schedule", &slot)
 		}
-		if err != nil && !errors.Is(err, store.ErrActiveRun) && !errors.Is(err, store.ErrSlotMoved) {
+		if err != nil && !errors.Is(err, store.ErrActiveRun) && !errors.Is(err, store.ErrStale) {
 			errs = append(errs, err)
 		}
 	}
