@@ -453,6 +453,16 @@ func (e *Engine) Loop(ctx context.Context, opts LoopOptions) error {
 		if opts.Pipeline == "" || !opts.Events || opts.Schedule || opts.Only != nil {
 			return errors.New("loop: EventsThrough needs Pipeline and Events, and excludes Schedule and Only")
 		}
+		// The drain dispatches Pipeline's events up to EventsThrough, so the
+		// target must be one of them: another pipeline's event would never be
+		// reached, and older events of the wrong pipeline would dispatch.
+		ev, err := e.Store.GetEvent(ctx, opts.EventsThrough)
+		if err != nil {
+			return fmt.Errorf("loop: EventsThrough: %w", err)
+		}
+		if ev.Pipeline != opts.Pipeline {
+			return fmt.Errorf("loop: event %d belongs to pipeline %q, not %q", ev.ID, ev.Pipeline, opts.Pipeline)
+		}
 		d = newDrain(opts.EventsThrough, opts.Pipeline)
 	}
 	poll := e.Poll
@@ -698,13 +708,13 @@ type advanceScope struct {
 // advanceAll advances every running run in scope. busy reports whether any
 // of them is still running afterwards.
 func (e *Engine) advanceAll(ctx context.Context, scope advanceScope) (busy bool, err error) {
-	runs, err := e.Store.ActiveRuns(ctx)
+	runs, err := e.Store.ActiveRuns(ctx, scope.pipeline)
 	if err != nil {
 		return e.inflightCount() > 0, err
 	}
 	var errs []error
 	for _, r := range runs {
-		if (scope.only != nil && !scope.only[r.ID]) || (scope.pipeline != "" && r.Pipeline != scope.pipeline) {
+		if scope.only != nil && !scope.only[r.ID] {
 			continue
 		}
 		running, err := e.advance(ctx, r, scope.launch)

@@ -647,9 +647,13 @@ func (s *Store) queryRuns(ctx context.Context, where string, args ...any) ([]Run
 	return out, rows.Err()
 }
 
-// ActiveRuns returns every running run, oldest first.
-func (s *Store) ActiveRuns(ctx context.Context) ([]Run, error) {
-	return s.queryRuns(ctx, `WHERE state=? ORDER BY id`, RunRunning)
+// ActiveRuns returns the running runs of pipeline ("" for every pipeline),
+// oldest first.
+func (s *Store) ActiveRuns(ctx context.Context, pipeline string) ([]Run, error) {
+	if pipeline == "" {
+		return s.queryRuns(ctx, `WHERE state=? ORDER BY id`, RunRunning)
+	}
+	return s.queryRuns(ctx, `WHERE state=? AND pipeline=? ORDER BY id`, RunRunning, pipeline)
 }
 
 // ListRuns returns a pipeline's runs, newest first.

@@ -203,10 +203,9 @@ func (e *Engine) startEvents(ctx context.Context, only string, yieldToSchedule b
 			if yieldToSchedule && scheduleCanFire(sp, p, running, scheduled, e.now()) && !eventBeforeSchedule(ev, p) {
 				break // the due schedule is older; it goes first
 			}
-			id, err := e.Store.CreateEventRun(ctx, store.Run{
-				Pipeline: p.Name, Trigger: "event", SpecYAML: p.SpecYAML, SpecHash: p.SpecHash,
-				SourceDir: p.SourceDir, CreatedAt: e.now(),
-			}, ids, ev.ID)
+			run := e.newRun(p)
+			run.Trigger = "event"
+			id, err := e.Store.CreateEventRun(ctx, run, ids, ev.ID)
 			if errors.Is(err, store.ErrActiveRun) || errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrStale) {
 				break // lost a race, or the pipeline was replaced or disabled meanwhile
 			}
