@@ -535,14 +535,12 @@ func TestWaitingRunsTheAwaitedRunWhenItIsResumed(t *testing.T) {
 		}
 		return ev.RunID
 	}
-	var targetCalls int
 	h.ex.stepFor = func(job stage.Job) string {
 		switch job.RunID {
 		case runOf(older.Event.ID):
 			return "ok-later" // still running while the target is resumed
 		case runOf(res.Event.ID):
-			targetCalls++
-			if targetCalls == 1 {
+			if job.Attempt == 1 {
 				return "fail"
 			}
 		}
@@ -578,6 +576,32 @@ func TestWaitingRunsTheAwaitedRunWhenItIsResumed(t *testing.T) {
 		if r, err := h.eng.Store.GetRun(ctx, runOf(id)); err != nil || r.State != store.RunSucceeded {
 			t.Errorf("event %d run %+v, %v; want succeeded", id, r, err)
 		}
+	}
+}
+
+// A drain of one pipeline refuses a target event of another: it would never
+// reach that event, and would dispatch the selected pipeline's older events
+// for a waiter that is not waiting on them (#66).
+func TestDrainRefusesATargetOfAnotherPipeline(t *testing.T) {
+	h := newHarness(t, nil)
+	h.add("name: ev\nevents: {max_queued: 10}\nstages:\n  - {id: a, cmd: x}\n", true)
+	h.add("name: other\nevents: {max_queued: 10}\nstages:\n  - {id: a, cmd: x}\n", true)
+	if _, err := h.eng.Trigger(context.Background(), EventRequest{Pipeline: "other", Source: SourceCLI, Payload: strings.NewReader("x"), MaxBytes: 1 << 20}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := h.trigger("", "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	err = h.eng.Loop(ctx, LoopOptions{Events: true, Pipeline: "other", EventsThrough: res.Event.ID, UntilIdle: true})
+	if err == nil || !strings.Contains(err.Error(), `belongs to pipeline "ev"`) {
+		t.Fatalf("loop over %q with an event of %q: %v; want a mismatch refusal", "other", "ev", err)
+	}
+	runs, err := h.eng.Store.ListRuns(ctx, "other", 0)
+	if err != nil || len(runs) != 0 {
+		t.Fatalf("other's runs = %d, %v; the refused drain must dispatch nothing", len(runs), err)
 	}
 }
 
