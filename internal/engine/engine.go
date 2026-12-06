@@ -290,7 +290,8 @@ func (e *Engine) Resume(ctx context.Context, runID int64, from string) (pipeline
 		// has no halted stage. ResumeRun refuses it too.
 		return "", fmt.Errorf("run %d: %w", runID, store.ErrSkippedRun)
 	}
-	if from == "" {
+	explicit := from != ""
+	if !explicit {
 		from = run.HaltStage
 	}
 	if from == "" {
@@ -304,21 +305,31 @@ func (e *Engine) Resume(ctx context.Context, runID int64, from string) (pipeline
 		return "", err
 	}
 	reset := map[string]bool{}
+	rewound := map[string]bool{}
 	for _, id := range sp.Dependents(from) {
 		reset[id] = true
+		rewound[id] = id != from
 	}
 	for _, st := range stages {
 		if st.State != store.StageSucceeded {
 			reset[st.StageID] = true
 		}
 	}
-	var ids []string
+	// A stage --from names runs even if an upstream stage said it is not
+	// needed (#70), and keeps that override until it succeeds: a plain
+	// resume never drops it. An explicit --from upstream of it asks the
+	// stages before it again, and with them whether it is needed.
+	var ids, forced []string
 	for _, st := range stages {
-		if reset[st.StageID] {
-			ids = append(ids, st.StageID)
+		if !reset[st.StageID] {
+			continue
+		}
+		ids = append(ids, st.StageID)
+		if explicit && st.StageID == from || st.Forced && !(explicit && rewound[st.StageID]) {
+			forced = append(forced, st.StageID)
 		}
 	}
-	if err := e.Store.ResumeRun(ctx, runID, ids); err != nil {
+	if err := e.Store.ResumeRun(ctx, runID, ids, forced); err != nil {
 		return "", err
 	}
 	e.Log.Info("run resumed", "run", runID, "from", from, "stages", ids)

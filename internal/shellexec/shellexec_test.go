@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -67,6 +68,30 @@ func TestInvalidResultFileFails(t *testing.T) {
 		j := job(t, "cat > \"$STAGEHAND_RESULT\" <<'EOF'\n"+body+"\nEOF")
 		if res := (Executor{}).Execute(context.Background(), j); res.Outcome != stage.Failed {
 			t.Errorf("result %q: got %+v, want failed", body, res)
+		}
+	}
+}
+
+// #70: a succeeding result file may name stages to skip; any other decision
+// with a skip list fails instead of dropping it.
+func TestResultFileSkipOnlyWithSuccess70(t *testing.T) {
+	for body, want := range map[string]stage.Outcome{
+		`{"skip":["brief-2"]}`:                             stage.Succeeded,
+		`{"decision":"succeeded","skip":["brief-2"]}`:      stage.Succeeded,
+		`{"decision":"blocked","skip":["brief-2"]}`:        stage.Failed,
+		`{"decision":"failed","summary":"x","skip":["b"]}`: stage.Failed,
+		`{"decision":"blocked","skip":[]}`:                 stage.Failed,
+		`{"decision":"blocked","skip":null}`:               stage.Failed,
+		`{"skip":null}`:                                    stage.Failed,
+		`{"skip":"brief-2"}`:                               stage.Failed,
+	} {
+		j := job(t, "cat > \"$STAGEHAND_RESULT\" <<'EOF'\n"+body+"\nEOF")
+		res := Executor{}.Execute(context.Background(), j)
+		if res.Outcome != want {
+			t.Errorf("result %s: got %+v, want %s", body, res, want)
+		}
+		if want == stage.Succeeded && !slices.Equal(res.Skip, []string{"brief-2"}) {
+			t.Errorf("result %s: skip %v, want [brief-2]", body, res.Skip)
 		}
 	}
 }
