@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -76,6 +77,16 @@ func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, 
 		switch a.State {
 		case store.AttemptSucceeded:
 			state = store.StageSucceeded
+			if a.SkipJSON != "" {
+				var skip []string
+				if err := json.Unmarshal([]byte(a.SkipJSON), &skip); err != nil {
+					state, summary = store.StageFailed, "skip list: "+err.Error()
+				} else if bad := unskippable(sp, st.StageID, skip); bad != "" {
+					state, summary = store.StageFailed, fmt.Sprintf("skip: %q is not a stage that needs %s", bad, st.StageID)
+				} else if err := e.skipStages(ctx, stages, st.StageID, skip); err != nil {
+					return true, err
+				}
+			}
 		case store.AttemptBlocked:
 			state = store.StageBlocked
 			if a.NeedsJSON != "" {
@@ -312,6 +323,39 @@ func (e *Engine) foldStage(ctx context.Context, st *store.RunStage, state, summa
 	return e.Store.UpdateStage(ctx, *st)
 }
 
+// unskippable returns the first name in skip that is not a stage which
+// transitively needs from, or "" if every name is one. A stage may only skip
+// work downstream of itself (#70).
+func unskippable(sp spec.Spec, from string, skip []string) string {
+	downstream := map[string]bool{}
+	for _, id := range sp.Dependents(from) {
+		if id != from {
+			downstream[id] = true
+		}
+	}
+	for _, id := range skip {
+		if !downstream[id] {
+			return id
+		}
+	}
+	return ""
+}
+
+// skipStages records each named stage that is still pending as succeeded
+// without running it, so its dependents proceed (#70). A named stage that
+// already ran or is running keeps its state.
+func (e *Engine) skipStages(ctx context.Context, stages []store.RunStage, from string, skip []string) error {
+	for i := range stages {
+		if stages[i].State != store.StagePending || !slices.Contains(skip, stages[i].StageID) {
+			continue
+		}
+		if err := e.foldStage(ctx, &stages[i], store.StageSucceeded, "skipped: "+from+" said it is not needed", nil, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // start records a new attempt for st and launches it. launched reports
 // whether its goroutine is running (and now owns the execution slot).
 func (e *Engine) start(ctx context.Context, run store.Run, sp spec.Spec, stg spec.Stage, st *store.RunStage) (launched bool, err error) {
@@ -414,6 +458,10 @@ func (e *Engine) start(ctx context.Context, run store.Run, sp spec.Spec, stg spe
 			a.State, a.Summary = store.AttemptInterrupted, errStopping.Error()
 		case res.Outcome == stage.Succeeded:
 			a.State = store.AttemptSucceeded
+			if len(res.Skip) > 0 {
+				raw, _ := json.Marshal(res.Skip)
+				a.SkipJSON = string(raw)
+			}
 		case res.Outcome == stage.Blocked:
 			a.State = store.AttemptBlocked
 			if len(res.Needs) > 0 {

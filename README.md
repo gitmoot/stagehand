@@ -209,8 +209,14 @@ Unit files and an example config are in [`deploy/`](deploy/).
   - The exit code decides the result.
   - To stop the run without failing it, a stage can write
     `{"decision":"blocked","summary":"…","needs":["…"]}` to `$STAGEHAND_RESULT`. The file takes
-    only `decision` (`succeeded`, `blocked` or `failed`), `summary` and `needs`; any other key fails
-    the stage.
+    only `decision` (`succeeded`, `blocked` or `failed`), `summary`, `needs` and `skip`; any other
+    key fails the stage.
+  - **Skipping later stages:** a succeeding stage can write `{"skip":["brief-2","look-3"]}` to say
+    those stages are not needed. They are recorded `succeeded` with no attempt and the summary
+    `skipped: <stage> said it is not needed`, so they cost nothing, and the stages that need them
+    still run. Skip does not spread: list every stage to skip. Each name must be a stage that
+    needs this one, directly or through other stages; any other name, or `skip` with a `blocked`
+    or `failed` decision, fails the stage.
 - **What a shell stage sees:**
   - `PATH` from the runner (a standard system `PATH` if it has none), `HOME` and `TZ` from the
     runner only if it has them, and `LANG=C.UTF-8`;

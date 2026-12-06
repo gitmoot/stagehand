@@ -32,6 +32,9 @@ type ResultFile struct {
 	Decision string   `json:"decision"`
 	Summary  string   `json:"summary"`
 	Needs    []string `json:"needs"`
+	// Skip names downstream stages a succeeding stage says are not needed
+	// (#70). The engine records them succeeded without running them.
+	Skip []string `json:"skip"`
 }
 
 // Execute runs the stage command. The exit code decides the outcome; a
@@ -120,7 +123,11 @@ func (e Executor) Execute(ctx context.Context, job stage.Job) stage.Result {
 		res.Outcome = stage.Succeeded
 		if rf != nil {
 			res.Summary = rf.Summary
+			res.Skip = rf.Skip
 		}
+	case len(rf.Skip) > 0:
+		res.Outcome = stage.Failed
+		res.Summary = fmt.Sprintf("result file: skip needs a succeeded decision, not %q", rf.Decision)
 	case rf.Decision == "blocked":
 		res.Outcome = stage.Blocked
 		res.Summary = rf.Summary

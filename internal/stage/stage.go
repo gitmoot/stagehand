@@ -70,6 +70,9 @@ type Result struct {
 	OutputTokens int64
 	// RetryAfter is how long the provider asked to wait (Limited only).
 	RetryAfter time.Duration
+	// Skip names downstream stages a succeeded attempt says are not needed
+	// (Succeeded only, #70).
+	Skip []string
 }
 
 // Executor runs one attempt. It must return when ctx is done, after stopping

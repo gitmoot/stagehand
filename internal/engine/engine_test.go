@@ -67,6 +67,9 @@ func (f *fakeExec) Execute(ctx context.Context, job stage.Job) stage.Result {
 		f.started <- id
 	}
 	code := 0
+	if names, ok := strings.CutPrefix(step, "skip:"); ok {
+		return stage.Result{Outcome: stage.Succeeded, ExitCode: &code, Cost: 0.5, Skip: strings.Split(names, ",")}
+	}
 	switch step {
 	case "ok":
 		return stage.Result{Outcome: stage.Succeeded, ExitCode: &code, Cost: 0.5}
@@ -859,5 +862,50 @@ func TestCancelReachesARetryStartedDuringTeardown(t *testing.T) {
 	}
 	if d, _ := h.eng.Run(context.Background(), id); d.State != store.RunCancelled {
 		t.Errorf("run %s, want cancelled", d.State)
+	}
+}
+
+// #70: a succeeded stage may say downstream stages are not needed. They are
+// recorded succeeded without running, and stages needing them still run.
+func TestSkippedStagesDoNotRunAndTheirDependentsDo70(t *testing.T) {
+	h := newHarness(t, map[string][]string{"a": {"skip:b,c"}})
+	h.add(diamond, false)
+	d := h.runToEnd(h.start("p"))
+	if d.State != store.RunSucceeded {
+		t.Fatalf("run %s at %q (%s), want succeeded", d.State, d.HaltStage, d.HaltReason)
+	}
+	for _, id := range []string{"b", "c"} {
+		if n := h.ex.callCount(id); n != 0 {
+			t.Errorf("skipped stage %s ran %d times", id, n)
+		}
+	}
+	if h.ex.callCount("d") != 1 || h.ex.callCount("e") != 1 {
+		t.Errorf("stages needing the skipped ones, or unrelated, did not run once: %v", h.ex.calls)
+	}
+	for _, s := range d.Stages {
+		if (s.ID == "b" || s.ID == "c") && (s.State != store.StageSucceeded || len(s.Attempts) != 0 || s.Summary != "skipped: a said it is not needed") {
+			t.Errorf("stage %s: %s, %d attempts, %q; want succeeded with no attempt and the skip summary", s.ID, s.State, len(s.Attempts), s.Summary)
+		}
+	}
+}
+
+// #70: a stage may skip only work downstream of itself; naming any other
+// stage fails it, and nothing it named is skipped.
+func TestSkippingAStageOutsideTheDownstreamFails70(t *testing.T) {
+	for _, skip := range []string{"skip:e", "skip:b,nope", "skip:a"} {
+		h := newHarness(t, map[string][]string{"a": {skip}})
+		h.add(diamond, false)
+		d := h.runToEnd(h.start("p"))
+		if d.State != store.RunFailed || d.HaltStage != "a" {
+			t.Fatalf("%s: run %s at %q, want failed at a", skip, d.State, d.HaltStage)
+		}
+		if !strings.Contains(d.HaltReason, "is not a stage that needs a") {
+			t.Errorf("%s: halt reason %q", skip, d.HaltReason)
+		}
+		for _, s := range d.Stages {
+			if s.ID == "b" && s.State == store.StageSucceeded {
+				t.Errorf("%s: b was skipped although the skip list was refused", skip)
+			}
+		}
 	}
 }

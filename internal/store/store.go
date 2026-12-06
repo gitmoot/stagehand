@@ -198,6 +198,8 @@ var migrations = []string{
 	`DROP INDEX runs_one_active;
 	CREATE INDEX runs_active ON runs(pipeline, state);
 	ALTER TABLE pipelines ADD COLUMN max_running INTEGER NOT NULL DEFAULT 1;`,
+	// 6: a succeeded attempt's list of downstream stages it skipped (#70).
+	`ALTER TABLE stage_attempts ADD COLUMN skip_json TEXT NOT NULL DEFAULT '';`,
 }
 
 func (s *Store) migrate(ctx context.Context) error {
@@ -420,7 +422,10 @@ type Attempt struct {
 	Resource string
 	Summary  string
 	// NeedsJSON is the JSON list a blocked attempt says it needs.
-	NeedsJSON  string
+	NeedsJSON string
+	// SkipJSON is the JSON list of downstream stages a succeeded attempt
+	// says are not needed (#70).
+	SkipJSON   string
 	StartedAt  time.Time
 	FinishedAt *time.Time
 	// LimitedUntil is when a limited attempt's usage limit ends.
@@ -834,7 +839,7 @@ func (s *Store) UpdateStage(ctx context.Context, st RunStage) error {
 
 // ---- attempts ----
 
-const attemptCols = `run_id, stage_id, attempt, state, exit_code, cost, input_tokens, output_tokens, log_path, resource, summary, needs_json, started_at, finished_at, limited_until`
+const attemptCols = `run_id, stage_id, attempt, state, exit_code, cost, input_tokens, output_tokens, log_path, resource, summary, needs_json, skip_json, started_at, finished_at, limited_until`
 
 func (s *Store) queryAttempts(ctx context.Context, where string, args ...any) ([]Attempt, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+attemptCols+` FROM stage_attempts `+where, args...)
@@ -849,7 +854,7 @@ func (s *Store) queryAttempts(ctx context.Context, where string, args ...any) ([
 		var started string
 		var finished, limited sql.NullString
 		if err := rows.Scan(&a.RunID, &a.StageID, &a.Attempt, &a.State, &exit, &a.Cost, &a.InputTokens, &a.OutputTokens,
-			&a.LogPath, &a.Resource, &a.Summary, &a.NeedsJSON, &started, &finished, &limited); err != nil {
+			&a.LogPath, &a.Resource, &a.Summary, &a.NeedsJSON, &a.SkipJSON, &started, &finished, &limited); err != nil {
 			return nil, err
 		}
 		if exit.Valid {
@@ -962,9 +967,9 @@ func (s *Store) FinishAttempt(ctx context.Context, a Attempt) error {
 	if a.ExitCode != nil {
 		exit = *a.ExitCode
 	}
-	res, err := s.db.ExecContext(ctx, `UPDATE stage_attempts SET state=?, exit_code=?, cost=?, input_tokens=?, output_tokens=?, summary=?, needs_json=?, finished_at=?, limited_until=?
+	res, err := s.db.ExecContext(ctx, `UPDATE stage_attempts SET state=?, exit_code=?, cost=?, input_tokens=?, output_tokens=?, summary=?, needs_json=?, skip_json=?, finished_at=?, limited_until=?
 		WHERE run_id=? AND stage_id=? AND attempt=? AND state=?`,
-		a.State, exit, a.Cost, a.InputTokens, a.OutputTokens, a.Summary, a.NeedsJSON, fmtTimePtr(a.FinishedAt), fmtLimitTimePtr(a.LimitedUntil), a.RunID, a.StageID, a.Attempt, AttemptRunning)
+		a.State, exit, a.Cost, a.InputTokens, a.OutputTokens, a.Summary, a.NeedsJSON, a.SkipJSON, fmtTimePtr(a.FinishedAt), fmtLimitTimePtr(a.LimitedUntil), a.RunID, a.StageID, a.Attempt, AttemptRunning)
 	return expectOne(res, err, fmt.Sprintf("running attempt %d/%s/%d", a.RunID, a.StageID, a.Attempt))
 }
 
