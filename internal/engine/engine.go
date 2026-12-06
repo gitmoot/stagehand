@@ -318,7 +318,7 @@ func (e *Engine) Resume(ctx context.Context, runID int64, from string) (pipeline
 			ids = append(ids, st.StageID)
 		}
 	}
-	if err := e.Store.ResumeRun(ctx, runID, ids); err != nil {
+	if err := e.Store.ResumeRun(ctx, runID, ids, from); err != nil {
 		return "", err
 	}
 	e.Log.Info("run resumed", "run", runID, "from", from, "stages", ids)

@@ -8,7 +8,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
@@ -77,16 +76,6 @@ func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, 
 		switch a.State {
 		case store.AttemptSucceeded:
 			state = store.StageSucceeded
-			if a.SkipJSON != "" {
-				var skip []string
-				if err := json.Unmarshal([]byte(a.SkipJSON), &skip); err != nil {
-					state, summary = store.StageFailed, "skip list: "+err.Error()
-				} else if bad := unskippable(sp, st.StageID, skip); bad != "" {
-					state, summary = store.StageFailed, fmt.Sprintf("skip: %q is not a stage that needs %s", bad, st.StageID)
-				} else if err := e.skipStages(ctx, stages, st.StageID, skip); err != nil {
-					return true, err
-				}
-			}
 		case store.AttemptBlocked:
 			state = store.StageBlocked
 			if a.NeedsJSON != "" {
@@ -134,12 +123,32 @@ func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, 
 		return false, e.Store.FinishRun(ctx, run.ID, store.RunCancelled, "", errCancelled.Error(), e.now())
 	}
 
-	// Start every pending stage whose needs all succeeded.
-	waiting := false
 	state := map[string]string{}
 	for _, st := range stages {
 		state[st.StageID] = st.State
 	}
+	// A ready stage that a succeeded upstream stage said is not needed (#70)
+	// is recorded succeeded without running. That can make another waived
+	// stage ready, so repeat until nothing changes.
+	waived := waivers(sp, stages, latest)
+	for again := len(waived) > 0; again; {
+		again = false
+		for i := range stages {
+			st := &stages[i]
+			by, ok := waived[st.StageID]
+			if !ok || st.Forced || st.State != store.StagePending || !needsMet(sp, st.StageID, state) {
+				continue
+			}
+			if err := e.foldStage(ctx, st, store.StageSucceeded, "skipped: "+by+" said it is not needed", nil, nil); err != nil {
+				return true, err
+			}
+			state[st.StageID] = store.StageSucceeded
+			again = true
+		}
+	}
+
+	// Start every pending stage whose needs all succeeded.
+	waiting := false
 	for i := range stages {
 		st := &stages[i]
 		if st.State != store.StagePending {
@@ -152,14 +161,7 @@ func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, 
 			}
 			continue
 		}
-		ready := true
-		for _, n := range stg.Needs {
-			if state[n] != store.StageSucceeded {
-				ready = false
-				break
-			}
-		}
-		if !ready {
+		if !needsMet(sp, st.StageID, state) {
 			continue
 		}
 		if st.LimitedUntil != nil && e.now().Before(*st.LimitedUntil) {
@@ -323,10 +325,9 @@ func (e *Engine) foldStage(ctx context.Context, st *store.RunStage, state, summa
 	return e.Store.UpdateStage(ctx, *st)
 }
 
-// unskippable returns the first name in skip that is not a stage which
-// transitively needs from, or "" if every name is one. A stage may only skip
-// work downstream of itself (#70).
-func unskippable(sp spec.Spec, from string, skip []string) string {
+// checkSkip refuses a skip list unless every name is a stage that needs from,
+// directly or through other stages (#70). An empty name is refused too.
+func checkSkip(sp spec.Spec, from string, skip []string) error {
 	downstream := map[string]bool{}
 	for _, id := range sp.Dependents(from) {
 		if id != from {
@@ -335,25 +336,52 @@ func unskippable(sp spec.Spec, from string, skip []string) string {
 	}
 	for _, id := range skip {
 		if !downstream[id] {
-			return id
-		}
-	}
-	return ""
-}
-
-// skipStages records each named stage that is still pending as succeeded
-// without running it, so its dependents proceed (#70). A named stage that
-// already ran or is running keeps its state.
-func (e *Engine) skipStages(ctx context.Context, stages []store.RunStage, from string, skip []string) error {
-	for i := range stages {
-		if stages[i].State != store.StagePending || !slices.Contains(skip, stages[i].StageID) {
-			continue
-		}
-		if err := e.foldStage(ctx, &stages[i], store.StageSucceeded, "skipped: "+from+" said it is not needed", nil, nil); err != nil {
-			return err
+			return fmt.Errorf("skip: %q is not a stage that needs %s", id, from)
 		}
 	}
 	return nil
+}
+
+// waivers maps each stage some succeeded stage said is not needed (#70) to
+// the first such stage in spec order. Only the attempt that made a stage
+// succeed since its last reset counts: a stage rerun by resume decides
+// again, and one waived after a resume has no decision of its own.
+func waivers(sp spec.Spec, stages []store.RunStage, latest map[string]store.Attempt) map[string]string {
+	var out map[string]string
+	for _, st := range stages {
+		a, ok := latest[st.StageID]
+		if st.State != store.StageSucceeded || st.Attempts <= st.RetryBase || !ok || a.Attempt != st.Attempts ||
+			a.State != store.AttemptSucceeded || a.SkipJSON == "" {
+			continue
+		}
+		var skip []string
+		if json.Unmarshal([]byte(a.SkipJSON), &skip) != nil || checkSkip(sp, st.StageID, skip) != nil {
+			continue // refused when the attempt finished; never stored
+		}
+		for _, id := range skip {
+			if _, seen := out[id]; !seen {
+				if out == nil {
+					out = map[string]string{}
+				}
+				out[id] = st.StageID
+			}
+		}
+	}
+	return out
+}
+
+// needsMet reports whether every stage id needs has succeeded.
+func needsMet(sp spec.Spec, id string, state map[string]string) bool {
+	stg, ok := sp.Stage(id)
+	if !ok {
+		return false
+	}
+	for _, n := range stg.Needs {
+		if state[n] != store.StageSucceeded {
+			return false
+		}
+	}
+	return true
 }
 
 // start records a new attempt for st and launches it. launched reports
@@ -459,8 +487,14 @@ func (e *Engine) start(ctx context.Context, run store.Run, sp spec.Spec, stg spe
 		case res.Outcome == stage.Succeeded:
 			a.State = store.AttemptSucceeded
 			if len(res.Skip) > 0 {
-				raw, _ := json.Marshal(res.Skip)
-				a.SkipJSON = string(raw)
+				if err := checkSkip(sp, stg.ID, res.Skip); err != nil {
+					// A failed attempt: retried like any other, and
+					// nothing in the list is applied.
+					a.State, a.Summary = store.AttemptFailed, err.Error()
+				} else {
+					raw, _ := json.Marshal(res.Skip)
+					a.SkipJSON = string(raw)
+				}
 			}
 		case res.Outcome == stage.Blocked:
 			a.State = store.AttemptBlocked

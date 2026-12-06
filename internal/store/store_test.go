@@ -120,13 +120,13 @@ func checkRunLimit(t *testing.T, s *Store) {
 	if err != nil {
 		t.Fatalf("run in a freed slot: %v", err)
 	}
-	if err := s.ResumeRun(ctx, first, []string{"a"}); !errors.Is(err, ErrActiveRun) {
+	if err := s.ResumeRun(ctx, first, []string{"a"}, "a"); !errors.Is(err, ErrActiveRun) {
 		t.Fatalf("resume into a full pipeline: %v; want ErrActiveRun", err)
 	}
 	if err := s.FinishRun(ctx, third, RunCancelled, "", "", base); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ResumeRun(ctx, first, []string{"a"}); err != nil {
+	if err := s.ResumeRun(ctx, first, []string{"a"}, "a"); err != nil {
 		t.Fatalf("resume into a freed slot: %v", err)
 	}
 }
@@ -176,7 +176,7 @@ func TestScheduledRunsCoalesceInsideTheAdmissionTransaction(t *testing.T) {
 	if !dueAt().Equal(later) {
 		t.Fatalf("a refused scheduled run moved next due to %v; want %v", dueAt(), later)
 	}
-	if err := s.ResumeRun(ctx, old, []string{"a"}); !errors.Is(err, ErrActiveRun) || strings.Contains(err.Error(), "max_running") {
+	if err := s.ResumeRun(ctx, old, []string{"a"}, "a"); !errors.Is(err, ErrActiveRun) || strings.Contains(err.Error(), "max_running") {
 		t.Fatalf("resumed scheduled run beside a running one: %v; want ErrActiveRun naming the scheduled run, not the cap", err)
 	}
 	mr := sr

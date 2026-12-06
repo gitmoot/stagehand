@@ -890,9 +890,9 @@ func TestSkippedStagesDoNotRunAndTheirDependentsDo70(t *testing.T) {
 }
 
 // #70: a stage may skip only work downstream of itself; naming any other
-// stage fails it, and nothing it named is skipped.
+// stage, or an empty name, fails the attempt, and nothing it named is skipped.
 func TestSkippingAStageOutsideTheDownstreamFails70(t *testing.T) {
-	for _, skip := range []string{"skip:e", "skip:b,nope", "skip:a"} {
+	for _, skip := range []string{"skip:e", "skip:b,nope", "skip:a", "skip:,b", "skip:b,,c"} {
 		h := newHarness(t, map[string][]string{"a": {skip}})
 		h.add(diamond, false)
 		d := h.runToEnd(h.start("p"))
@@ -906,6 +906,93 @@ func TestSkippingAStageOutsideTheDownstreamFails70(t *testing.T) {
 			if s.ID == "b" && s.State == store.StageSucceeded {
 				t.Errorf("%s: b was skipped although the skip list was refused", skip)
 			}
+			if s.ID == "a" && (len(s.Attempts) != 1 || s.Attempts[0].State != store.AttemptFailed) {
+				t.Errorf("%s: a's attempts %+v, want one failed attempt", skip, s.Attempts)
+			}
 		}
+	}
+}
+
+// #70: a refused skip list is a failed attempt, so the stage's retry budget
+// applies and the retry's own decision stands.
+func TestRefusedSkipListIsRetried70(t *testing.T) {
+	h := newHarness(t, map[string][]string{"a": {"skip:nope", "skip:b"}})
+	h.add("name: p\nstages:\n  - {id: a, cmd: x, retry: 1}\n  - {id: b, cmd: x, needs: [a]}\n  - {id: c, cmd: x, needs: [b]}\n", false)
+	d := h.runToEnd(h.start("p"))
+	if d.State != store.RunSucceeded {
+		t.Fatalf("run %s at %q (%s), want succeeded after the retry", d.State, d.HaltStage, d.HaltReason)
+	}
+	if h.ex.callCount("a") != 2 || h.ex.callCount("b") != 0 || h.ex.callCount("c") != 1 {
+		t.Errorf("calls %v, want a twice, b skipped, c once", h.ex.calls)
+	}
+}
+
+const optionalChain70 = `
+name: p
+stages:
+  - {id: sel, cmd: x}
+  - {id: ver, cmd: x, needs: [sel]}
+  - {id: opt, cmd: x, needs: [ver]}
+  - {id: pub, cmd: x, needs: [opt]}
+`
+
+// #70: skipping a stage waives its run, not its needs. While ver has not
+// succeeded, nothing after it runs; on resume the retained selector's
+// decision still holds unless --from names the skipped stage or reruns the
+// selector.
+func TestSkipWaitsForTheSkippedStagesNeedsAndSurvivesResume70(t *testing.T) {
+	for _, tc := range []struct {
+		from    string
+		sel     []string
+		optRuns int
+	}{
+		{"", []string{"skip:opt"}, 0},
+		{"ver", []string{"skip:opt"}, 0},
+		{"opt", []string{"skip:opt"}, 1},
+		{"sel", []string{"skip:opt", "ok"}, 1},
+	} {
+		h := newHarness(t, map[string][]string{"sel": tc.sel, "ver": {"fail", "ok"}})
+		h.add(optionalChain70, false)
+		id := h.start("p")
+		d := h.runToEnd(id)
+		if d.State != store.RunFailed || d.HaltStage != "ver" {
+			t.Fatalf("from %q: run %s at %q, want failed at ver", tc.from, d.State, d.HaltStage)
+		}
+		if got := states(d); got["opt"] == store.StageSucceeded || got["pub"] == store.StageSucceeded || h.ex.callCount("pub") != 0 {
+			t.Fatalf("from %q: past a failed prerequisite: %v, calls %v", tc.from, got, h.ex.calls)
+		}
+		if _, err := h.eng.Resume(context.Background(), id, tc.from); err != nil {
+			t.Fatal(err)
+		}
+		d = h.runToEnd(id)
+		if d.State != store.RunSucceeded {
+			t.Fatalf("from %q: resumed run %s at %q (%s)", tc.from, d.State, d.HaltStage, d.HaltReason)
+		}
+		if n := h.ex.callCount("opt"); n != tc.optRuns {
+			t.Errorf("from %q: opt ran %d times, want %d (calls %v)", tc.from, n, tc.optRuns, h.ex.calls)
+		}
+		if h.ex.callCount("pub") != 1 {
+			t.Errorf("from %q: pub ran %d times, want 1", tc.from, h.ex.callCount("pub"))
+		}
+	}
+}
+
+// #70: a stage skipped after a resume makes no decision: a skip list from
+// the attempt it ran before the resume no longer applies.
+func TestASkippedStagesOldSkipListIsIgnored70(t *testing.T) {
+	h := newHarness(t, map[string][]string{"sel": {"ok", "skip:opt"}, "opt": {"skip:pub"}, "ver": {"fail", "ok"}})
+	h.add("name: p\nstages:\n  - {id: sel, cmd: x}\n  - {id: opt, cmd: x, needs: [sel]}\n  - {id: ver, cmd: x, needs: [opt]}\n  - {id: pub, cmd: x, needs: [ver]}\n", false)
+	id := h.start("p")
+	if d := h.runToEnd(id); d.State != store.RunFailed || d.HaltStage != "ver" {
+		t.Fatalf("run %s at %q, want failed at ver", d.State, d.HaltStage)
+	}
+	if _, err := h.eng.Resume(context.Background(), id, "sel"); err != nil {
+		t.Fatal(err)
+	}
+	if d := h.runToEnd(id); d.State != store.RunSucceeded {
+		t.Fatalf("resumed run %s at %q (%s)", d.State, d.HaltStage, d.HaltReason)
+	}
+	if h.ex.callCount("opt") != 1 || h.ex.callCount("pub") != 1 {
+		t.Errorf("calls %v: want opt once (before the resume) and pub once", h.ex.calls)
 	}
 }

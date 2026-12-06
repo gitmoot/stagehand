@@ -198,8 +198,10 @@ var migrations = []string{
 	`DROP INDEX runs_one_active;
 	CREATE INDEX runs_active ON runs(pipeline, state);
 	ALTER TABLE pipelines ADD COLUMN max_running INTEGER NOT NULL DEFAULT 1;`,
-	// 6: a succeeded attempt's list of downstream stages it skipped (#70).
-	`ALTER TABLE stage_attempts ADD COLUMN skip_json TEXT NOT NULL DEFAULT '';`,
+	// 6 (#70): a succeeded attempt's list of downstream stages it said are
+	// not needed, and a stage resume --from named, which runs even so.
+	`ALTER TABLE stage_attempts ADD COLUMN skip_json TEXT NOT NULL DEFAULT '';
+	ALTER TABLE run_stages ADD COLUMN forced INTEGER NOT NULL DEFAULT 0;`,
 }
 
 func (s *Store) migrate(ctx context.Context) error {
@@ -404,6 +406,9 @@ type RunStage struct {
 	// LimitWaits counts the usage limits the stage waited out since it was
 	// created or last resumed; it gets one such wait.
 	LimitWaits int
+	// Forced marks the stage the last resume named with --from: it runs
+	// even if an upstream stage said it is not needed (#70).
+	Forced bool
 }
 
 // Attempt is one execution of one stage.
@@ -756,9 +761,10 @@ func (s *Store) RequestCancel(ctx context.Context, id int64) error {
 }
 
 // ResumeRun moves a parked run back to running and resets the given stages to
-// pending, in one transaction. It fails with ErrActiveRun if the pipeline has
-// no free run slot (see checkRunSlot).
-func (s *Store) ResumeRun(ctx context.Context, id int64, reset []string) error {
+// pending, in one transaction. Of those, only the stage from is marked
+// forced. It fails with ErrActiveRun if the pipeline has no free run slot
+// (see checkRunSlot).
+func (s *Store) ResumeRun(ctx context.Context, id int64, reset []string, from string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -789,8 +795,8 @@ func (s *Store) ResumeRun(ctx context.Context, id int64, reset []string) error {
 		return err
 	}
 	for _, sid := range reset {
-		if _, err := tx.ExecContext(ctx, `UPDATE run_stages SET state=?, retry_base=attempts, limit_waits=0, summary='', needs_json='', finished_at=NULL, limited_until=NULL WHERE run_id=? AND stage_id=?`,
-			StagePending, id, sid); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE run_stages SET state=?, retry_base=attempts, limit_waits=0, summary='', needs_json='', finished_at=NULL, limited_until=NULL, forced=? WHERE run_id=? AND stage_id=?`,
+			StagePending, sid == from, id, sid); err != nil {
 			return err
 		}
 	}
@@ -799,7 +805,7 @@ func (s *Store) ResumeRun(ctx context.Context, id int64, reset []string) error {
 
 // ---- stages ----
 
-const stageCols = `run_id, stage_id, position, state, attempts, retry_base, limit_waits, summary, needs_json, started_at, finished_at, limited_until`
+const stageCols = `run_id, stage_id, position, state, attempts, retry_base, limit_waits, summary, needs_json, started_at, finished_at, limited_until, forced`
 
 // ListStages returns a run's stages in spec order.
 func (s *Store) ListStages(ctx context.Context, runID int64) ([]RunStage, error) {
@@ -812,7 +818,7 @@ func (s *Store) ListStages(ctx context.Context, runID int64) ([]RunStage, error)
 	for rows.Next() {
 		var st RunStage
 		var started, finished, limited sql.NullString
-		if err := rows.Scan(&st.RunID, &st.StageID, &st.Position, &st.State, &st.Attempts, &st.RetryBase, &st.LimitWaits, &st.Summary, &st.NeedsJSON, &started, &finished, &limited); err != nil {
+		if err := rows.Scan(&st.RunID, &st.StageID, &st.Position, &st.State, &st.Attempts, &st.RetryBase, &st.LimitWaits, &st.Summary, &st.NeedsJSON, &started, &finished, &limited, &st.Forced); err != nil {
 			return nil, err
 		}
 		if st.StartedAt, err = parseTimePtr(started); err != nil {

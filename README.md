@@ -212,11 +212,17 @@ Unit files and an example config are in [`deploy/`](deploy/).
     only `decision` (`succeeded`, `blocked` or `failed`), `summary`, `needs` and `skip`; any other
     key fails the stage.
   - **Skipping later stages:** a succeeding stage can write `{"skip":["brief-2","look-3"]}` to say
-    those stages are not needed. They are recorded `succeeded` with no attempt and the summary
-    `skipped: <stage> said it is not needed`, so they cost nothing, and the stages that need them
-    still run. Skip does not spread: list every stage to skip. Each name must be a stage that
-    needs this one, directly or through other stages; any other name, or `skip` with a `blocked`
-    or `failed` decision, fails the stage.
+    those stages are not needed.
+    - A skipped stage still waits for its own `needs`. Once they succeed it is recorded
+      `succeeded` with the summary `skipped: <stage> said it is not needed` and creates no new
+      attempt, and the stages that need it run.
+    - Skip does not spread: list every stage to skip.
+    - Each name must be a stage that needs this one, directly or through other stages. Any other
+      name (or an empty one) fails the attempt, which is retried like any failure, and nothing on
+      the list is skipped. `skip` with a `blocked` or `failed` decision fails the stage, even
+      when the list is empty.
+    - On resume, the decision stands while the stage that made it is not rerun. `--from` that
+      stage asks it again; `--from` a skipped stage runs that stage.
 - **What a shell stage sees:**
   - `PATH` from the runner (a standard system `PATH` if it has none), `HOME` and `TZ` from the
     runner only if it has them, and `LANG=C.UTF-8`;
