@@ -81,6 +81,9 @@ func TestResultFileSkipOnlyWithSuccess70(t *testing.T) {
 		`{"decision":"blocked","skip":["brief-2"]}`:        stage.Failed,
 		`{"decision":"failed","summary":"x","skip":["b"]}`: stage.Failed,
 		`{"decision":"blocked","skip":[]}`:                 stage.Failed,
+		`{"decision":"blocked","skip":null}`:               stage.Failed,
+		`{"skip":null}`:                                    stage.Failed,
+		`{"skip":"brief-2"}`:                               stage.Failed,
 	} {
 		j := job(t, "cat > \"$STAGEHAND_RESULT\" <<'EOF'\n"+body+"\nEOF")
 		res := Executor{}.Execute(context.Background(), j)

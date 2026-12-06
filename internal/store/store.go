@@ -13,6 +13,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -406,8 +407,9 @@ type RunStage struct {
 	// LimitWaits counts the usage limits the stage waited out since it was
 	// created or last resumed; it gets one such wait.
 	LimitWaits int
-	// Forced marks the stage the last resume named with --from: it runs
-	// even if an upstream stage said it is not needed (#70).
+	// Forced marks a stage resume --from named: it runs even if an upstream
+	// stage said it is not needed (#70). The engine decides what a resume
+	// keeps (see Engine.Resume).
 	Forced bool
 }
 
@@ -761,10 +763,10 @@ func (s *Store) RequestCancel(ctx context.Context, id int64) error {
 }
 
 // ResumeRun moves a parked run back to running and resets the given stages to
-// pending, in one transaction. Of those, only the stage from is marked
-// forced. It fails with ErrActiveRun if the pipeline has no free run slot
+// pending, in one transaction. A reset stage is forced exactly when forced
+// lists it. It fails with ErrActiveRun if the pipeline has no free run slot
 // (see checkRunSlot).
-func (s *Store) ResumeRun(ctx context.Context, id int64, reset []string, from string) error {
+func (s *Store) ResumeRun(ctx context.Context, id int64, reset, forced []string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -796,7 +798,7 @@ func (s *Store) ResumeRun(ctx context.Context, id int64, reset []string, from st
 	}
 	for _, sid := range reset {
 		if _, err := tx.ExecContext(ctx, `UPDATE run_stages SET state=?, retry_base=attempts, limit_waits=0, summary='', needs_json='', finished_at=NULL, limited_until=NULL, forced=? WHERE run_id=? AND stage_id=?`,
-			StagePending, sid == from, id, sid); err != nil {
+			StagePending, slices.Contains(forced, sid), id, sid); err != nil {
 			return err
 		}
 	}

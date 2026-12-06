@@ -33,9 +33,9 @@ type ResultFile struct {
 	Summary  string   `json:"summary"`
 	Needs    []string `json:"needs"`
 	// Skip names downstream stages a succeeding stage says are not needed
-	// (#70). A pointer, so a present but empty list is told from an absent
-	// one (JSON null counts as absent).
-	Skip *[]string `json:"skip"`
+	// (#70). Kept raw so a present field, even null or empty, is told from
+	// an absent one; readResult requires a list of strings.
+	Skip json.RawMessage `json:"skip"`
 }
 
 // Execute runs the stage command. The exit code decides the outcome; a
@@ -125,7 +125,7 @@ func (e Executor) Execute(ctx context.Context, job stage.Job) stage.Result {
 		if rf != nil {
 			res.Summary = rf.Summary
 			if rf.Skip != nil {
-				res.Skip = *rf.Skip
+				_ = json.Unmarshal(rf.Skip, &res.Skip) // checked by readResult
 			}
 		}
 	case rf.Skip != nil:
@@ -176,6 +176,12 @@ func readResult(path string) (*ResultFile, error) {
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&rf); err != nil {
 		return nil, fmt.Errorf("result file is not valid JSON: %v", err)
+	}
+	if rf.Skip != nil {
+		var skip []string
+		if bytes.Equal(bytes.TrimSpace(rf.Skip), []byte("null")) || json.Unmarshal(rf.Skip, &skip) != nil {
+			return nil, errors.New("result file: skip must be a list of stage names")
+		}
 	}
 	return &rf, nil
 }

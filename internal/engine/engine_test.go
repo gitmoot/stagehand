@@ -996,3 +996,54 @@ func TestASkippedStagesOldSkipListIsIgnored70(t *testing.T) {
 		t.Errorf("calls %v: want opt once (before the resume) and pub once", h.ex.calls)
 	}
 }
+
+// #70: --from a skipped stage keeps its override until it succeeds. When it
+// fails beside another stage that becomes the halt stage, a plain resume
+// still runs it rather than reviving the old skip.
+func TestForcedStageStaysForcedAcrossAPlainResume70(t *testing.T) {
+	h := newHarness(t, map[string][]string{"sel": {"skip:opt"}, "opt": {"fail", "ok"}, "gate": {"fail", "fail", "ok"}})
+	h.add("name: p\nstages:\n  - {id: sel, cmd: x}\n  - {id: gate, cmd: x}\n  - {id: opt, cmd: x, needs: [sel]}\n  - {id: pub, cmd: x, needs: [opt, gate]}\n", false)
+	id := h.start("p")
+	if d := h.runToEnd(id); d.State != store.RunFailed || d.HaltStage != "gate" || h.ex.callCount("opt") != 0 {
+		t.Fatalf("run %s at %q, opt ran %d times; want failed at gate with opt skipped", d.State, d.HaltStage, h.ex.callCount("opt"))
+	}
+	for _, from := range []string{"opt", ""} {
+		if _, err := h.eng.Resume(context.Background(), id, from); err != nil {
+			t.Fatal(err)
+		}
+		d := h.runToEnd(id)
+		if from == "opt" && (d.State != store.RunFailed || d.HaltStage != "gate") {
+			t.Fatalf("after --from opt: run %s at %q, want failed at gate", d.State, d.HaltStage)
+		}
+		if from == "" && d.State != store.RunSucceeded {
+			t.Fatalf("after a plain resume: run %s at %q (%s)", d.State, d.HaltStage, d.HaltReason)
+		}
+	}
+	if h.ex.callCount("opt") != 2 || h.ex.callCount("pub") != 1 {
+		t.Errorf("calls %v: want opt twice (failed, then ok) and pub once", h.ex.calls)
+	}
+}
+
+// #70: an explicit --from upstream of a forced stage asks again whether it is
+// needed, so the selector's new decision applies.
+func TestRewindingTheSelectorClearsTheOverride70(t *testing.T) {
+	h := newHarness(t, map[string][]string{"sel": {"skip:opt", "skip:opt"}, "opt": {"fail"}, "gate": {"fail", "ok"}})
+	h.add("name: p\nstages:\n  - {id: sel, cmd: x}\n  - {id: opt, cmd: x, needs: [sel]}\n  - {id: gate, cmd: x}\n", false)
+	id := h.start("p")
+	h.runToEnd(id)
+	if _, err := h.eng.Resume(context.Background(), id, "opt"); err != nil {
+		t.Fatal(err)
+	}
+	if d := h.runToEnd(id); d.State != store.RunFailed || h.ex.callCount("opt") != 1 {
+		t.Fatalf("after --from opt: run %s, opt ran %d times; want failed with opt run once", d.State, h.ex.callCount("opt"))
+	}
+	if _, err := h.eng.Resume(context.Background(), id, "sel"); err != nil {
+		t.Fatal(err)
+	}
+	if d := h.runToEnd(id); d.State != store.RunSucceeded {
+		t.Fatalf("after --from sel: run %s at %q (%s)", d.State, d.HaltStage, d.HaltReason)
+	}
+	if h.ex.callCount("sel") != 2 || h.ex.callCount("opt") != 1 {
+		t.Errorf("calls %v: want sel asked again and opt skipped again", h.ex.calls)
+	}
+}
