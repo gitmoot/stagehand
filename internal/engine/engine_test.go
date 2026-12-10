@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1045,5 +1046,52 @@ func TestRewindingTheSelectorClearsTheOverride70(t *testing.T) {
 	}
 	if h.ex.callCount("sel") != 2 || h.ex.callCount("opt") != 1 {
 		t.Errorf("calls %v: want sel asked again and opt skipped again", h.ex.calls)
+	}
+}
+
+// #72: one scheduler pass skips a chain of waived stages whatever order the
+// spec declares them in: each waived stage is visited after the stages it
+// needs.
+func TestAWaivedChainDeclaredInReverseIsSkipped72(t *testing.T) {
+	h := newHarness(t, map[string][]string{"sel": {"skip:o1,o2,o3"}})
+	h.add("name: p\nstages:\n  - {id: pub, cmd: x, needs: [o3]}\n  - {id: o3, cmd: x, needs: [o2]}\n  - {id: o2, cmd: x, needs: [o1]}\n  - {id: o1, cmd: x, needs: [sel]}\n  - {id: sel, cmd: x}\n", false)
+	d := h.runToEnd(h.start("p"))
+	if d.State != store.RunSucceeded {
+		t.Fatalf("run %s at %q (%s), want succeeded", d.State, d.HaltStage, d.HaltReason)
+	}
+	if !slices.Equal(h.ex.calls, []string{"sel", "pub"}) {
+		t.Errorf("calls %v, want sel then pub with o1-o3 skipped", h.ex.calls)
+	}
+}
+
+// #72: a stored skip list is only decoded when it is replayed. One that does
+// not decode fails the stage that wrote it, with the reason, instead of being
+// read as no skip list and running the stages it skipped.
+func TestAStoredSkipListThatDoesNotDecodeFailsItsStage72(t *testing.T) {
+	for _, stored := range []string{`{`, `null`, `[]`, `"opt"`} {
+		h := newHarness(t, map[string][]string{"sel": {"skip:opt"}, "ver": {"fail", "ok"}})
+		h.add(optionalChain70, false)
+		id := h.start("p")
+		if d := h.runToEnd(id); d.State != store.RunFailed || d.HaltStage != "ver" {
+			t.Fatalf("%s: run %s at %q, want failed at ver", stored, d.State, d.HaltStage)
+		}
+		db, err := sql.Open("sqlite", "file:"+filepath.Join(h.eng.Home, "stagehand.db")+"?_pragma=busy_timeout(15000)")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`UPDATE stage_attempts SET skip_json=? WHERE run_id=? AND stage_id='sel'`, stored, id); err != nil {
+			t.Fatal(err)
+		}
+		db.Close()
+		if _, err := h.eng.Resume(context.Background(), id, ""); err != nil {
+			t.Fatal(err)
+		}
+		d := h.runToEnd(id)
+		if d.State != store.RunFailed || d.HaltStage != "sel" || !strings.Contains(d.HaltReason, "stored skip list") {
+			t.Fatalf("%s: run %s at %q (%s), want failed at sel naming the stored skip list", stored, d.State, d.HaltStage, d.HaltReason)
+		}
+		if h.ex.callCount("ver") != 1 || h.ex.callCount("opt") != 0 || h.ex.callCount("pub") != 0 {
+			t.Errorf("%s: calls %v, want nothing run after the unreadable list", stored, h.ex.calls)
+		}
 	}
 }

@@ -123,27 +123,33 @@ func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, 
 		return false, e.Store.FinishRun(ctx, run.ID, store.RunCancelled, "", errCancelled.Error(), e.now())
 	}
 
+	waived, err := e.waivers(ctx, stages, latest)
+	if err != nil {
+		return true, err
+	}
 	state := map[string]string{}
 	for _, st := range stages {
 		state[st.StageID] = st.State
 	}
 	// A ready stage that a succeeded upstream stage said is not needed (#70)
-	// is recorded succeeded without running. That can make another waived
-	// stage ready, so repeat until nothing changes.
-	waived := waivers(sp, stages, latest)
-	for again := len(waived) > 0; again; {
-		again = false
+	// is recorded succeeded without running. In dependency order a waived
+	// stage's needs are settled before it is reached, so one pass skips a
+	// whole chain of them however the spec declares it.
+	if len(waived) > 0 {
+		byID := make(map[string]*store.RunStage, len(stages))
 		for i := range stages {
-			st := &stages[i]
-			by, ok := waived[st.StageID]
-			if !ok || st.Forced || st.State != store.StagePending || !needsMet(sp, st.StageID, state) {
+			byID[stages[i].StageID] = &stages[i]
+		}
+		for _, stg := range sp.InDependencyOrder() {
+			by, ok := waived[stg.ID]
+			st := byID[stg.ID]
+			if !ok || st == nil || st.Forced || st.State != store.StagePending || !needsMet(stg.Needs, state) {
 				continue
 			}
 			if err := e.foldStage(ctx, st, store.StageSucceeded, "skipped: "+by+" said it is not needed", nil, nil); err != nil {
 				return true, err
 			}
-			state[st.StageID] = store.StageSucceeded
-			again = true
+			state[stg.ID] = store.StageSucceeded
 		}
 	}
 
@@ -161,7 +167,7 @@ func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, 
 			}
 			continue
 		}
-		if !needsMet(sp, st.StageID, state) {
+		if !needsMet(stg.Needs, state) {
 			continue
 		}
 		if st.LimitedUntil != nil && e.now().Before(*st.LimitedUntil) {
@@ -346,17 +352,26 @@ func checkSkip(sp spec.Spec, from string, skip []string) error {
 // the first such stage in spec order. Only the attempt that made a stage
 // succeed since its last reset counts: a stage rerun by resume decides
 // again, and one waived after a resume has no decision of its own.
-func waivers(sp spec.Spec, stages []store.RunStage, latest map[string]store.Attempt) map[string]string {
+//
+// The list was checked against the run's spec before it was stored, and a
+// run's spec snapshot never changes, so here it is only decoded. A stored
+// list that does not decode fails the stage that wrote it: the run parks
+// on that stage with the reason, instead of running the stages it skipped.
+func (e *Engine) waivers(ctx context.Context, stages []store.RunStage, latest map[string]store.Attempt) (map[string]string, error) {
 	var out map[string]string
-	for _, st := range stages {
+	for i := range stages {
+		st := &stages[i]
 		a, ok := latest[st.StageID]
 		if st.State != store.StageSucceeded || st.Attempts <= st.RetryBase || !ok || a.Attempt != st.Attempts ||
 			a.State != store.AttemptSucceeded || a.SkipJSON == "" {
 			continue
 		}
 		var skip []string
-		if json.Unmarshal([]byte(a.SkipJSON), &skip) != nil || checkSkip(sp, st.StageID, skip) != nil {
-			continue // refused when the attempt finished; never stored
+		if err := json.Unmarshal([]byte(a.SkipJSON), &skip); err != nil || len(skip) == 0 {
+			if err := e.foldStage(ctx, st, store.StageFailed, fmt.Sprintf("stored skip list %q is not a list of stage names", a.SkipJSON), nil, nil); err != nil {
+				return nil, err
+			}
+			continue
 		}
 		for _, id := range skip {
 			if _, seen := out[id]; !seen {
@@ -367,16 +382,12 @@ func waivers(sp spec.Spec, stages []store.RunStage, latest map[string]store.Atte
 			}
 		}
 	}
-	return out
+	return out, nil
 }
 
-// needsMet reports whether every stage id needs has succeeded.
-func needsMet(sp spec.Spec, id string, state map[string]string) bool {
-	stg, ok := sp.Stage(id)
-	if !ok {
-		return false
-	}
-	for _, n := range stg.Needs {
+// needsMet reports whether every stage in needs has succeeded.
+func needsMet(needs []string, state map[string]string) bool {
+	for _, n := range needs {
 		if state[n] != store.StageSucceeded {
 			return false
 		}
