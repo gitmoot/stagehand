@@ -13,7 +13,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
@@ -762,11 +761,17 @@ func (s *Store) RequestCancel(ctx context.Context, id int64) error {
 	return expectOne(res, err, fmt.Sprintf("running run %d", id))
 }
 
+// StageReset is one stage ResumeRun sets back to pending, and whether it is
+// forced afterwards.
+type StageReset struct {
+	StageID string
+	Forced  bool
+}
+
 // ResumeRun moves a parked run back to running and resets the given stages to
-// pending, in one transaction. A reset stage is forced exactly when forced
-// lists it. It fails with ErrActiveRun if the pipeline has no free run slot
-// (see checkRunSlot).
-func (s *Store) ResumeRun(ctx context.Context, id int64, reset, forced []string) error {
+// pending, in one transaction. It fails with ErrActiveRun if the pipeline has
+// no free run slot (see checkRunSlot).
+func (s *Store) ResumeRun(ctx context.Context, id int64, resets []StageReset) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -796,9 +801,9 @@ func (s *Store) ResumeRun(ctx context.Context, id int64, reset, forced []string)
 	if _, err := tx.ExecContext(ctx, `UPDATE runs SET state=?, halt_stage='', halt_reason='', cancel_requested=0, finished_at=NULL WHERE id=?`, RunRunning, id); err != nil {
 		return err
 	}
-	for _, sid := range reset {
+	for _, r := range resets {
 		if _, err := tx.ExecContext(ctx, `UPDATE run_stages SET state=?, retry_base=attempts, limit_waits=0, summary='', needs_json='', finished_at=NULL, limited_until=NULL, forced=? WHERE run_id=? AND stage_id=?`,
-			StagePending, slices.Contains(forced, sid), id, sid); err != nil {
+			StagePending, r.Forced, id, r.StageID); err != nil {
 			return err
 		}
 	}

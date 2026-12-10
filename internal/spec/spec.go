@@ -444,6 +444,35 @@ func (s Spec) Dependents(id string) []string {
 	return out
 }
 
+// InDependencyOrder returns the stages so that each comes after every stage
+// it needs, keeping spec order where the needs allow. The spec must be valid:
+// Load refuses cycles and unknown needs.
+func (s Spec) InDependencyOrder() []Stage {
+	index := make(map[string]int, len(s.Stages))
+	for i, st := range s.Stages {
+		index[st.ID] = i
+	}
+	placed := make([]bool, len(s.Stages))
+	out := make([]Stage, 0, len(s.Stages))
+	var place func(i int)
+	place = func(i int) {
+		if placed[i] {
+			return
+		}
+		placed[i] = true
+		for _, n := range s.Stages[i].Needs {
+			if j, ok := index[n]; ok {
+				place(j)
+			}
+		}
+		out = append(out, s.Stages[i])
+	}
+	for i := range s.Stages {
+		place(i)
+	}
+	return out
+}
+
 func (s Spec) findCycle() []string {
 	needs := map[string][]string{}
 	for _, st := range s.Stages {

@@ -33,9 +33,28 @@ type ResultFile struct {
 	Summary  string   `json:"summary"`
 	Needs    []string `json:"needs"`
 	// Skip names downstream stages a succeeding stage says are not needed
-	// (#70). Kept raw so a present field, even null or empty, is told from
-	// an absent one; readResult requires a list of strings.
-	Skip json.RawMessage `json:"skip"`
+	// (#70).
+	Skip SkipList `json:"skip"`
+}
+
+// SkipList is the result file's skip field. Set tells a present field, even
+// an empty list, from an absent one. Anything but a list of strings, null
+// included, does not decode.
+type SkipList struct {
+	Set bool
+	IDs []string
+}
+
+var errSkipList = errors.New("result file: skip must be a list of stage names")
+
+// UnmarshalJSON decodes a JSON list of strings. encoding/json calls it for
+// an explicit null too, which it refuses.
+func (l *SkipList) UnmarshalJSON(raw []byte) error {
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) || json.Unmarshal(raw, &l.IDs) != nil {
+		return errSkipList
+	}
+	l.Set = true
+	return nil
 }
 
 // Execute runs the stage command. The exit code decides the outcome; a
@@ -124,11 +143,9 @@ func (e Executor) Execute(ctx context.Context, job stage.Job) stage.Result {
 		res.Outcome = stage.Succeeded
 		if rf != nil {
 			res.Summary = rf.Summary
-			if rf.Skip != nil {
-				_ = json.Unmarshal(rf.Skip, &res.Skip) // checked by readResult
-			}
+			res.Skip = rf.Skip.IDs
 		}
-	case rf.Skip != nil:
+	case rf.Skip.Set:
 		// Present, even empty: skip belongs only to a succeeding stage.
 		res.Outcome = stage.Failed
 		res.Summary = fmt.Sprintf("result file: skip needs a succeeded decision, not %q", rf.Decision)
@@ -174,14 +191,10 @@ func readResult(path string) (*ResultFile, error) {
 	var rf ResultFile
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&rf); err != nil {
+	if err := dec.Decode(&rf); errors.Is(err, errSkipList) {
+		return nil, errSkipList
+	} else if err != nil {
 		return nil, fmt.Errorf("result file is not valid JSON: %v", err)
-	}
-	if rf.Skip != nil {
-		var skip []string
-		if bytes.Equal(bytes.TrimSpace(rf.Skip), []byte("null")) || json.Unmarshal(rf.Skip, &skip) != nil {
-			return nil, errors.New("result file: skip must be a list of stage names")
-		}
 	}
 	return &rf, nil
 }

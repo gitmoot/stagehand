@@ -212,7 +212,7 @@ func TestLongUsageLimitSkipsTheRun(t *testing.T) {
 	if _, err := h.eng.Resume(ctx, id, ""); !errors.Is(err, store.ErrSkippedRun) {
 		t.Errorf("engine resume of a skipped run: %v", err)
 	}
-	if err := h.eng.Store.ResumeRun(ctx, id, []string{"r"}, nil); !errors.Is(err, store.ErrSkippedRun) {
+	if err := h.eng.Store.ResumeRun(ctx, id, []store.StageReset{{StageID: "r"}}); !errors.Is(err, store.ErrSkippedRun) {
 		t.Errorf("store resume of a skipped run: %v", err)
 	}
 }

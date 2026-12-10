@@ -317,19 +317,22 @@ func (e *Engine) Resume(ctx context.Context, runID int64, from string) (pipeline
 	}
 	// A stage --from names runs even if an upstream stage said it is not
 	// needed (#70), and keeps that override until it succeeds: a plain
-	// resume never drops it. An explicit --from upstream of it asks the
-	// stages before it again, and with them whether it is needed.
-	var ids, forced []string
+	// resume never drops it. An explicit --from upstream of it clears the
+	// override. That does not decide again whether it is needed: the
+	// retained decision applies until the stage that made it reruns.
+	var resets []store.StageReset
+	var ids []string
 	for _, st := range stages {
 		if !reset[st.StageID] {
 			continue
 		}
 		ids = append(ids, st.StageID)
-		if explicit && st.StageID == from || st.Forced && !(explicit && rewound[st.StageID]) {
-			forced = append(forced, st.StageID)
-		}
+		resets = append(resets, store.StageReset{
+			StageID: st.StageID,
+			Forced:  explicit && st.StageID == from || st.Forced && !(explicit && rewound[st.StageID]),
+		})
 	}
-	if err := e.Store.ResumeRun(ctx, runID, ids, forced); err != nil {
+	if err := e.Store.ResumeRun(ctx, runID, resets); err != nil {
 		return "", err
 	}
 	e.Log.Info("run resumed", "run", runID, "from", from, "stages", ids)
