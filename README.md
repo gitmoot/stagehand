@@ -138,6 +138,11 @@ uid 1000), and the VM is destroyed afterwards.
 - **Model calls:** the guest's omp sends them to `http://10.0.2.2:<host-port>`, the only host port
   a sandboxd instance exposes. There, stagehand runs a **run gateway** for the length of the
   attempt. It accepts only that attempt's random token, removes it, and forwards the call.
+  The guest reaches anthropic models through `ANTHROPIC_BASE_URL`. For any other provider named in
+  the stage's `model` (`openai-codex/gpt-6.3-astra`), stagehand also writes the guest omp's
+  `models.yml` with that provider on omp's `pi-native` transport to the same gateway, and passes
+  the token in `STAGEHAND_GATEWAY_TOKEN`; it is never written to the VM's disk. The provider must
+  be in the omp auth-gateway's catalog and in the guest omp's model list.
 - **Run identity:** every call the run gateway forwards carries `X-Stagehand-Pipeline: <pipeline>`
   and `X-Stagehand-Run: <run id>`, taken from the attempt the token belongs to. Any `X-Stagehand-*`
   header the guest sent is dropped first, so a guest cannot claim another pipeline. `gateway-proxy`

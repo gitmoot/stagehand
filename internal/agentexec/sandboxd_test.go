@@ -247,6 +247,64 @@ func TestSandboxdRunsOmpInAFreshVMAndDestroysIt(t *testing.T) {
 	}
 }
 
+// A non-anthropic model has no URL or credential in the VM unless stagehand
+// routes its provider through the run gateway: models.yml in the agent dir
+// names the provider pi-native at the gateway, and the token stays in the
+// environment, never in the file. An anthropic model gets neither.
+func TestSandboxdRoutesANonAnthropicModelThroughTheGateway(t *testing.T) {
+	for _, tc := range []struct {
+		model, provider string
+	}{
+		{"openai-codex/gpt-6.3-astra", "openai-codex"},
+		{"anthropic/claude-opus-5-5", ""},
+		{"", ""},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			f, be, _ := newFake(t)
+			f.ompLines = []string{msg(`{"ok":true}`, 0.1), end}
+			job := newJob(t, 1)
+			job.Stage.Model = tc.model
+			if res := (Executor{Backend: be}).Execute(context.Background(), job); res.Outcome != stage.Succeeded {
+				t.Fatalf("%+v", res)
+			}
+			env := f.execs[len(f.execs)-1]["envs"].(map[string]any)
+			models, uploaded := f.uploads["/home/user/.stagehand/agent/models.yml"]
+			if tc.provider == "" {
+				if uploaded || env["STAGEHAND_GATEWAY_TOKEN"] != nil {
+					t.Fatalf("models.yml %q, token %v for model %q; want neither", models, env["STAGEHAND_GATEWAY_TOKEN"], tc.model)
+				}
+				return
+			}
+			want := "providers:\n  " + tc.provider + ":\n    transport: pi-native\n    baseUrl: http://10.0.2.2:43293\n    apiKey: STAGEHAND_GATEWAY_TOKEN\n"
+			if models != want {
+				t.Errorf("models.yml = %q, want %q", models, want)
+			}
+			token, _ := env["STAGEHAND_GATEWAY_TOKEN"].(string)
+			if !strings.HasPrefix(token, "sh-run-") || token != env["ANTHROPIC_API_KEY"] {
+				t.Errorf("STAGEHAND_GATEWAY_TOKEN = %q, want the attempt's token %v", token, env["ANTHROPIC_API_KEY"])
+			}
+			if strings.Contains(models, "sh-run-") {
+				t.Error("the token was written into models.yml")
+			}
+		})
+	}
+}
+
+// A provider id that cannot be written into models.yml as is fails the
+// attempt before any VM is created.
+func TestSandboxdRefusesAProviderItCannotRoute(t *testing.T) {
+	f, be, _ := newFake(t)
+	job := newJob(t, 1)
+	job.Stage.Model = "evil: {x}/m"
+	res := (Executor{Backend: be}).Execute(context.Background(), job)
+	if res.Outcome == stage.Succeeded || !strings.Contains(res.Summary, "cannot be routed") {
+		t.Fatalf("%+v, want a refusal naming the provider", res)
+	}
+	if len(f.created) != 0 {
+		t.Errorf("created %v, want no VM", f.created)
+	}
+}
+
 func TestSandboxdOverBudgetDestroysVM(t *testing.T) {
 	f, be, addr := newFake(t)
 	f.ompLines = []string{msg("step", 0.6), msg("step", 0.6)}
