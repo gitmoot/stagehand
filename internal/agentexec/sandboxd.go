@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"path"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -32,7 +33,48 @@ const (
 	// sandboxJobPrefix marks a tracked resource as the sandboxd job id a VM
 	// is created under.
 	sandboxJobPrefix = "sandboxd-job:"
+	// gatewayTokenEnv names the guest variable holding the attempt's token
+	// for a provider routed through guestModels.
+	gatewayTokenEnv = "STAGEHAND_GATEWAY_TOKEN"
 )
+
+// providerName is what guestModels accepts as a provider id: it is written
+// into YAML unquoted.
+var providerName = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
+
+// gatewayProvider returns the provider of the stage's --model when it is not
+// anthropic, else "". The guest reaches anthropic through ANTHROPIC_BASE_URL;
+// any other provider has no URL or credential in the VM until guestModels
+// routes it through the run gateway. A model without a provider (a bare id or
+// a role) is left to omp.
+func gatewayProvider(args []string) (string, error) {
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		model, ok := strings.CutPrefix(a, "--model=")
+		if !ok {
+			continue
+		}
+		provider, _, qualified := strings.Cut(model, "/")
+		if !qualified || provider == "anthropic" {
+			return "", nil
+		}
+		if !providerName.MatchString(provider) {
+			return "", fmt.Errorf("model %q: provider %q cannot be routed through the run gateway", model, provider)
+		}
+		return provider, nil
+	}
+	return "", nil
+}
+
+// guestModels is the guest omp's models.yml for a non-anthropic provider: omp's
+// pi-native transport to the run gateway, which forwards /v1/pi/stream to the
+// omp auth-gateway like any other model call. The token is read from
+// gatewayTokenEnv, so it is never written to the VM's disk.
+func guestModels(provider, gatewayURL string) []byte {
+	return []byte("providers:\n  " + provider + ":\n    transport: pi-native\n    baseUrl: " + gatewayURL + "\n    apiKey: " + gatewayTokenEnv + "\n")
+}
 
 // Sandboxd runs omp in a fresh sandboxd Firecracker VM per attempt. The VM
 // gets the input files and nothing else from the host: no environment, no
@@ -61,6 +103,10 @@ type Sandboxd struct {
 
 // Run creates a VM, runs omp in it, and destroys it.
 func (s Sandboxd) Run(ctx context.Context, req Request, onLine func([]byte)) (int, error) {
+	provider, err := gatewayProvider(req.Args)
+	if err != nil {
+		return 0, err
+	}
 	token, err := modelgw.NewToken()
 	if err != nil {
 		return 0, err
@@ -153,22 +199,29 @@ func (s Sandboxd) Run(ctx context.Context, req Request, onLine func([]byte)) (in
 			return 0, err
 		}
 	}
+	env := map[string]string{
+		"HOME":                guestHome,
+		"PATH":                "/usr/local/bin:/usr/bin:/bin",
+		"LANG":                "C.UTF-8",
+		"PI_CODING_AGENT_DIR": guestAgentDir,
+		"PI_NO_TITLE":         "1",
+		"ANTHROPIC_BASE_URL":  s.GuestGatewayURL,
+		"ANTHROPIC_API_KEY":   token,
+		"NO_PROXY":            "10.0.2.2,127.0.0.1,localhost",
+	}
+	if provider != "" {
+		if err := s.Client.Upload(ctx, sb, path.Join(guestAgentDir, "models.yml"), guestModels(provider, s.GuestGatewayURL)); err != nil {
+			return 0, err
+		}
+		env[gatewayTokenEnv] = token
+	}
 
 	lines := &lineWriter{onLine: onLine}
 	code, err = s.Client.Exec(ctx, sb, sandboxd.Process{
 		Cmd:  s.GuestOmp,
 		Args: req.Args,
 		Dir:  guestWork,
-		Env: map[string]string{
-			"HOME":                guestHome,
-			"PATH":                "/usr/local/bin:/usr/bin:/bin",
-			"LANG":                "C.UTF-8",
-			"PI_CODING_AGENT_DIR": guestAgentDir,
-			"PI_NO_TITLE":         "1",
-			"ANTHROPIC_BASE_URL":  s.GuestGatewayURL,
-			"ANTHROPIC_API_KEY":   token,
-			"NO_PROXY":            "10.0.2.2,127.0.0.1,localhost",
-		},
+		Env:  env,
 	}, lines, req.Stderr)
 	lines.flush()
 	if s.Log != nil {
