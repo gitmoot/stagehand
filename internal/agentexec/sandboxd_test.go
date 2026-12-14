@@ -249,8 +249,9 @@ func TestSandboxdRunsOmpInAFreshVMAndDestroysIt(t *testing.T) {
 
 // A non-anthropic model has no URL or credential in the VM unless stagehand
 // routes its provider through the run gateway: models.yml in the agent dir
-// names the provider pi-native at the gateway, and the token stays in the
-// environment, never in the file. An anthropic model gets neither.
+// names the provider pi-native at the gateway, and its apiKey names the
+// variable holding the attempt's token, never the token itself. An anthropic
+// model, a bare id or a role gets no models.yml.
 func TestSandboxdRoutesANonAnthropicModelThroughTheGateway(t *testing.T) {
 	for _, tc := range []struct {
 		model, provider string
@@ -258,6 +259,8 @@ func TestSandboxdRoutesANonAnthropicModelThroughTheGateway(t *testing.T) {
 		{"openai-codex/gpt-6.3-astra", "openai-codex"},
 		{"anthropic/claude-opus-5-5", ""},
 		{"", ""},
+		{"@smol", ""},
+		{"pi/smol", ""},
 	} {
 		t.Run(tc.model, func(t *testing.T) {
 			f, be, _ := newFake(t)
@@ -270,18 +273,17 @@ func TestSandboxdRoutesANonAnthropicModelThroughTheGateway(t *testing.T) {
 			env := f.execs[len(f.execs)-1]["envs"].(map[string]any)
 			models, uploaded := f.uploads["/home/user/.stagehand/agent/models.yml"]
 			if tc.provider == "" {
-				if uploaded || env["STAGEHAND_GATEWAY_TOKEN"] != nil {
-					t.Fatalf("models.yml %q, token %v for model %q; want neither", models, env["STAGEHAND_GATEWAY_TOKEN"], tc.model)
+				if uploaded {
+					t.Fatalf("models.yml %q for model %q; want none", models, tc.model)
 				}
 				return
 			}
-			want := "providers:\n  " + tc.provider + ":\n    transport: pi-native\n    baseUrl: http://10.0.2.2:43293\n    apiKey: STAGEHAND_GATEWAY_TOKEN\n"
+			want := "providers:\n  " + tc.provider + ":\n    transport: pi-native\n    baseUrl: http://10.0.2.2:43293\n    apiKey: ANTHROPIC_API_KEY\n"
 			if models != want {
 				t.Errorf("models.yml = %q, want %q", models, want)
 			}
-			token, _ := env["STAGEHAND_GATEWAY_TOKEN"].(string)
-			if !strings.HasPrefix(token, "sh-run-") || token != env["ANTHROPIC_API_KEY"] {
-				t.Errorf("STAGEHAND_GATEWAY_TOKEN = %q, want the attempt's token %v", token, env["ANTHROPIC_API_KEY"])
+			if token, _ := env["ANTHROPIC_API_KEY"].(string); !strings.HasPrefix(token, "sh-run-") {
+				t.Errorf("ANTHROPIC_API_KEY = %q, want the attempt's token", token)
 			}
 			if strings.Contains(models, "sh-run-") {
 				t.Error("the token was written into models.yml")

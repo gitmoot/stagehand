@@ -140,9 +140,10 @@ uid 1000), and the VM is destroyed afterwards.
   attempt. It accepts only that attempt's random token, removes it, and forwards the call.
   The guest reaches anthropic models through `ANTHROPIC_BASE_URL`. For any other provider named in
   the stage's `model` (`openai-codex/gpt-6.3-astra`), stagehand also writes the guest omp's
-  `models.yml` with that provider on omp's `pi-native` transport to the same gateway, and passes
-  the token in `STAGEHAND_GATEWAY_TOKEN`; it is never written to the VM's disk. The provider must
-  be in the omp auth-gateway's catalog and in the guest omp's model list.
+  `models.yml` with that provider on omp's `pi-native` transport to the same gateway. Its
+  `apiKey` names `ANTHROPIC_API_KEY`, which already holds the token, so the token is never
+  written to the VM's disk. A role (`@smol`, or the legacy `pi/smol`) is left to omp. The
+  provider must be in the omp auth-gateway's catalog and in the guest omp's model list.
 - **Run identity:** every call the run gateway forwards carries `X-Stagehand-Pipeline: <pipeline>`
   and `X-Stagehand-Run: <run id>`, taken from the attempt the token belongs to. Any `X-Stagehand-*`
   header the guest sent is dropped first, so a guest cannot claim another pipeline. `gateway-proxy`
@@ -226,6 +227,9 @@ Unit files and an example config are in [`deploy/`](deploy/).
       name (or an empty one) fails the attempt, which is retried like any failure, and nothing on
       the list is skipped. `skip` must be a list; with a `blocked` or `failed` decision it fails
       the stage, even when empty or `null`.
+    - The stored list is checked again, the same way, every time the runner reads it back. If it
+      no longer passes (a damaged database), the stage that wrote it fails, nothing on the list
+      is skipped, and no stage after that stage starts, even one whose direct needs succeeded.
     - On resume, the decision stands while the stage that made it is not rerun. `--from` a skipped
       stage runs it, and keeps running it on later plain resumes until it succeeds. `--from` any
       stage upstream of it clears that override, and the stage is skipped again if the decision

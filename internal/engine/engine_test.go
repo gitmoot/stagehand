@@ -1064,25 +1064,19 @@ func TestAWaivedChainDeclaredInReverseIsSkipped72(t *testing.T) {
 	}
 }
 
-// #72: a stored skip list is only decoded when it is replayed. One that does
-// not decode fails the stage that wrote it, with the reason, instead of being
-// read as no skip list and running the stages it skipped.
+// #72, #76: a stored skip list that does not pass when it is replayed (not
+// a list, a null or empty name, a name outside the stage's reach) fails the
+// stage that wrote it, with the reason, instead of being read as no skip list
+// and running the stages it skipped.
 func TestAStoredSkipListThatDoesNotDecodeFailsItsStage72(t *testing.T) {
-	for _, stored := range []string{`{`, `null`, `[]`, `"opt"`} {
+	for _, stored := range []string{`{`, `null`, `[]`, `"opt"`, `["opt",null]`, `[null]`, `[""]`, `["opt","nope"]`, `["sel"]`} {
 		h := newHarness(t, map[string][]string{"sel": {"skip:opt"}, "ver": {"fail", "ok"}})
 		h.add(optionalChain70, false)
 		id := h.start("p")
 		if d := h.runToEnd(id); d.State != store.RunFailed || d.HaltStage != "ver" {
 			t.Fatalf("%s: run %s at %q, want failed at ver", stored, d.State, d.HaltStage)
 		}
-		db, err := sql.Open("sqlite", "file:"+filepath.Join(h.eng.Home, "stagehand.db")+"?_pragma=busy_timeout(15000)")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := db.Exec(`UPDATE stage_attempts SET skip_json=? WHERE run_id=? AND stage_id='sel'`, stored, id); err != nil {
-			t.Fatal(err)
-		}
-		db.Close()
+		corruptSkip(t, h, id, "sel", stored)
 		if _, err := h.eng.Resume(context.Background(), id, ""); err != nil {
 			t.Fatal(err)
 		}
@@ -1093,5 +1087,65 @@ func TestAStoredSkipListThatDoesNotDecodeFailsItsStage72(t *testing.T) {
 		if h.ex.callCount("ver") != 1 || h.ex.callCount("opt") != 0 || h.ex.callCount("pub") != 0 {
 			t.Errorf("%s: calls %v, want nothing run after the unreadable list", stored, h.ex.calls)
 		}
+	}
+}
+
+// corruptSkip overwrites the skip list a run's stage stored, as a damaged
+// database would.
+func corruptSkip(t *testing.T, h *harness, id int64, stageID, stored string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(h.eng.Home, "stagehand.db")+"?_pragma=busy_timeout(15000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`UPDATE stage_attempts SET skip_json=? WHERE run_id=? AND stage_id=?`, stored, id, stageID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// #75: when replay refuses a retained stage's skip list, that stage fails
+// and nothing after it starts, even a stage whose direct needs were
+// retained as succeeded by the resume.
+func TestNothingAfterARefusedSkipListStarts75(t *testing.T) {
+	h := newHarness(t, map[string][]string{"sel": {"skip:pub"}, "opt": {"fail", "ok"}})
+	h.add(optionalChain70, false)
+	id := h.start("p")
+	if d := h.runToEnd(id); d.State != store.RunFailed || d.HaltStage != "opt" {
+		t.Fatalf("run %s at %q, want failed at opt", d.State, d.HaltStage)
+	}
+	corruptSkip(t, h, id, "sel", `{`)
+	if _, err := h.eng.Resume(context.Background(), id, ""); err != nil {
+		t.Fatal(err)
+	}
+	d := h.runToEnd(id)
+	if d.State != store.RunFailed || d.HaltStage != "sel" {
+		t.Fatalf("run %s at %q (%s), want failed at sel", d.State, d.HaltStage, d.HaltReason)
+	}
+	if h.ex.callCount("opt") != 1 || h.ex.callCount("pub") != 0 {
+		t.Errorf("calls %v: opt or pub ran after sel's skip list was refused", h.ex.calls)
+	}
+}
+
+// #77: a stored skip list that names a real stage outside the writer's reach
+// is refused as a whole on replay: that stage is not skipped but runs, and
+// the writer fails.
+func TestAStoredSkipListCannotSkipAnUnrelatedStage77(t *testing.T) {
+	h := newHarness(t, map[string][]string{"sel": {"skip:opt"}, "side": {"fail", "ok"}})
+	h.add(optionalChain70+"  - {id: side, cmd: x}\n", false)
+	id := h.start("p")
+	if d := h.runToEnd(id); d.State != store.RunFailed || d.HaltStage != "side" {
+		t.Fatalf("run %s at %q, want failed at side", d.State, d.HaltStage)
+	}
+	corruptSkip(t, h, id, "sel", `["side"]`)
+	if _, err := h.eng.Resume(context.Background(), id, ""); err != nil {
+		t.Fatal(err)
+	}
+	d := h.runToEnd(id)
+	if h.ex.callCount("side") != 2 {
+		t.Errorf("side ran %d times, want 2: the corrupted list skipped it (calls %v)", h.ex.callCount("side"), h.ex.calls)
+	}
+	if d.State != store.RunFailed || d.HaltStage != "sel" || !strings.Contains(d.HaltReason, "refused") {
+		t.Errorf("run %s at %q (%s), want failed at sel with the list refused", d.State, d.HaltStage, d.HaltReason)
 	}
 }

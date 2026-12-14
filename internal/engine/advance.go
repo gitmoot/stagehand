@@ -123,27 +123,36 @@ func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, 
 		return false, e.Store.FinishRun(ctx, run.ID, store.RunCancelled, "", errCancelled.Error(), e.now())
 	}
 
-	waived, err := e.waivers(ctx, stages, latest)
-	if err != nil {
-		return true, err
+	// A retained skip list (#70) that no longer passes the checks it passed
+	// when it was stored (a damaged database) fails the stage that wrote
+	// it, and none of the list applies.
+	waived, refused := waivers(sp, stages, latest)
+	for i := range stages {
+		if reason, ok := refused[stages[i].StageID]; ok {
+			if err := e.foldStage(ctx, &stages[i], store.StageFailed, reason, nil, nil); err != nil {
+				return true, err
+			}
+		}
 	}
 	state := map[string]string{}
 	for _, st := range stages {
 		state[st.StageID] = st.State
 	}
+	held := heldBack(sp, stages)
 	// A ready stage that a succeeded upstream stage said is not needed (#70)
 	// is recorded succeeded without running. In dependency order a waived
 	// stage's needs are settled before it is reached, so one pass skips a
 	// whole chain of them however the spec declares it.
-	if len(waived) > 0 {
+	if anyWaivable(stages, waived) {
 		byID := make(map[string]*store.RunStage, len(stages))
 		for i := range stages {
 			byID[stages[i].StageID] = &stages[i]
 		}
-		for _, stg := range sp.InDependencyOrder() {
+		for _, i := range sp.InDependencyOrder() {
+			stg := &sp.Stages[i]
 			by, ok := waived[stg.ID]
 			st := byID[stg.ID]
-			if !ok || st == nil || st.Forced || st.State != store.StagePending || !needsMet(stg.Needs, state) {
+			if !ok || st == nil || !waivable(st) || !needsMet(stg.Needs, state) {
 				continue
 			}
 			if err := e.foldStage(ctx, st, store.StageSucceeded, "skipped: "+by+" said it is not needed", nil, nil); err != nil {
@@ -167,7 +176,7 @@ func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, 
 			}
 			continue
 		}
-		if !needsMet(stg.Needs, state) {
+		if !needsMet(stg.Needs, state) || held[st.StageID] {
 			continue
 		}
 		if st.LimitedUntil != nil && e.now().Before(*st.LimitedUntil) {
@@ -348,17 +357,17 @@ func checkSkip(sp spec.Spec, from string, skip []string) error {
 	return nil
 }
 
-// waivers maps each stage some succeeded stage said is not needed (#70) to
-// the first such stage in spec order. Only the attempt that made a stage
-// succeed since its last reset counts: a stage rerun by resume decides
-// again, and one waived after a resume has no decision of its own.
+// waivers reads the retained skip decisions (#70). waived maps each stage
+// some succeeded stage said is not needed to the first such stage in spec
+// order. Only the attempt that made a stage succeed since its last reset
+// counts: a stage rerun by resume decides again, and one waived after a
+// resume has no decision of its own.
 //
-// The list was checked against the run's spec before it was stored, and a
-// run's spec snapshot never changes, so here it is only decoded. A stored
-// list that does not decode fails the stage that wrote it: the run parks
-// on that stage with the reason, instead of running the stages it skipped.
-func (e *Engine) waivers(ctx context.Context, stages []store.RunStage, latest map[string]store.Attempt) (map[string]string, error) {
-	var out map[string]string
+// A stored list is checked again as a whole, the same way as when it was
+// stored: a damaged one must not skip stages its stage never named, nor
+// stages outside its reach. refused maps each stage whose list fails to
+// the reason; nothing on that list is applied.
+func waivers(sp spec.Spec, stages []store.RunStage, latest map[string]store.Attempt) (waived, refused map[string]string) {
 	for i := range stages {
 		st := &stages[i]
 		a, ok := latest[st.StageID]
@@ -366,23 +375,86 @@ func (e *Engine) waivers(ctx context.Context, stages []store.RunStage, latest ma
 			a.State != store.AttemptSucceeded || a.SkipJSON == "" {
 			continue
 		}
-		var skip []string
-		if err := json.Unmarshal([]byte(a.SkipJSON), &skip); err != nil || len(skip) == 0 {
-			if err := e.foldStage(ctx, st, store.StageFailed, fmt.Sprintf("stored skip list %q is not a list of stage names", a.SkipJSON), nil, nil); err != nil {
-				return nil, err
+		skip, err := storedSkip(sp, st.StageID, a.SkipJSON)
+		if err != nil {
+			if refused == nil {
+				refused = map[string]string{}
 			}
+			refused[st.StageID] = err.Error()
 			continue
 		}
 		for _, id := range skip {
-			if _, seen := out[id]; !seen {
-				if out == nil {
-					out = map[string]string{}
+			if _, seen := waived[id]; !seen {
+				if waived == nil {
+					waived = map[string]string{}
 				}
-				out[id] = st.StageID
+				waived[id] = st.StageID
 			}
 		}
 	}
-	return out, nil
+	return waived, refused
+}
+
+// storedSkip decodes the skip list from's attempt stored and checks it: a
+// non-empty list of stage names, each downstream of from. A null item
+// decodes into a fresh slice as "", which checkSkip refuses like any name
+// that is not a stage.
+func storedSkip(sp spec.Spec, from, raw string) ([]string, error) {
+	var skip []string
+	if err := json.Unmarshal([]byte(raw), &skip); err != nil || len(skip) == 0 {
+		return nil, fmt.Errorf("stored skip list %q is not a list of stage names", raw)
+	}
+	if err := checkSkip(sp, from, skip); err != nil {
+		return nil, fmt.Errorf("stored skip list %q refused: %v", raw, err)
+	}
+	return skip, nil
+}
+
+// heldBack is every stage downstream of one that did not succeed. Within
+// one execution such a stage cannot have succeeded descendants, except
+// those a resume retained when a stage before them now fails, such as the
+// writer of a refused skip list. Those descendants must not let the stages
+// after them start: a stage waits for everything before it, not only for
+// its direct needs.
+func heldBack(sp spec.Spec, stages []store.RunStage) map[string]bool {
+	var held map[string]bool
+	for _, st := range stages {
+		switch st.State {
+		case store.StagePending, store.StageRunning, store.StageSucceeded:
+			continue
+		}
+		if held[st.StageID] {
+			continue
+		}
+		for _, id := range sp.Dependents(st.StageID) {
+			if held == nil {
+				held = map[string]bool{}
+			}
+			held[id] = true
+		}
+	}
+	return held
+}
+
+// waivable reports whether a waiver may settle st: pending and not forced by
+// resume --from. A held-back stage needs nothing more: settling it starts
+// nothing, and the stages after it are held back too.
+func waivable(st *store.RunStage) bool {
+	return st.State == store.StagePending && !st.Forced
+}
+
+// anyWaivable reports whether some waived stage could be settled now, so a
+// pass with nothing to settle skips ordering the stages.
+func anyWaivable(stages []store.RunStage, waived map[string]string) bool {
+	if len(waived) == 0 {
+		return false
+	}
+	for i := range stages {
+		if _, ok := waived[stages[i].StageID]; ok && waivable(&stages[i]) {
+			return true
+		}
+	}
+	return false
 }
 
 // needsMet reports whether every stage in needs has succeeded.
