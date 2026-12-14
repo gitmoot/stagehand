@@ -28,6 +28,9 @@ type Request struct {
 	Files map[string][]byte
 	// Args are omp's arguments, without the binary.
 	Args []string
+	// Model is the stage's model as written in the spec (omp --model), or
+	// "" for omp's default.
+	Model string
 	// Track and Release are the attempt's resource record (see
 	// stage.Job): Track before starting anything outside the runner,
 	// Release once it is confirmed gone.
@@ -124,7 +127,7 @@ func (x Executor) Execute(ctx context.Context, job stage.Job) stage.Result {
 			cancel(errOverBudget{spent: spent, limit: st.MaxCost})
 		}
 	}
-	exitCode, runErr := x.Backend.Run(runCtx, Request{Files: files, Args: args, Track: job.Track, Release: job.Release, Stderr: logf, Pipeline: job.Pipeline, RunID: job.RunID}, onLine)
+	exitCode, runErr := x.Backend.Run(runCtx, Request{Files: files, Args: args, Model: st.Model, Track: job.Track, Release: job.Release, Stderr: logf, Pipeline: job.Pipeline, RunID: job.RunID}, onLine)
 
 	mu.Lock()
 	defer mu.Unlock()

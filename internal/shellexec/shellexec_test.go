@@ -88,6 +88,9 @@ func TestResultFileSkipOnlyWithSuccess70(t *testing.T) {
 		`{"skip":null}`:                                    stage.Failed,
 		`{"skip":"brief-2"}`:                               stage.Failed,
 		`{"skip":[1]}`:                                     stage.Failed,
+		`{"skip":["brief-2",null]}`:                        stage.Failed,
+		`{"skip":["brief-2","x"],"skip":[null]}`:           stage.Failed,
+		`{"skip":["x","y"],"skip":["brief-2"]}`:            stage.Succeeded,
 	} {
 		j := job(t, "cat > \"$STAGEHAND_RESULT\" <<'EOF'\n"+body+"\nEOF")
 		res := Executor{}.Execute(context.Background(), j)
@@ -198,10 +201,9 @@ func TestCommandWaitsForTrackingAndCancelStillWorks(t *testing.T) {
 	}
 }
 
-// #72: the skip field decodes exactly when it is a JSON list whose items are
-// strings (a null item decodes as "", which the engine then refuses as a
-// stage name). Present marks it set; null and every other value are refused.
-// Seeded so a failure reproduces.
+// #72, #74: the skip field decodes exactly when it is a JSON list of strings;
+// a present field is non-nil, even empty. Null, a null item and every other
+// value are refused. Seeded so a failure reproduces.
 func TestSkipListDecodesOnlyAListOfStrings72(t *testing.T) {
 	r := rand.New(rand.NewPCG(72, 2026))
 	var gen func(depth int) any
@@ -248,8 +250,6 @@ func TestSkipListDecodesOnlyAListOfStrings72(t *testing.T) {
 				switch s := item.(type) {
 				case string:
 					want = append(want, s)
-				case nil:
-					want = append(want, "")
 				default:
 					ok = false
 				}
@@ -258,14 +258,14 @@ func TestSkipListDecodesOnlyAListOfStrings72(t *testing.T) {
 		var rf ResultFile
 		err = json.Unmarshal(raw, &rf)
 		switch {
-		case ok && (err != nil || !rf.Skip.Set || !slices.Equal(rf.Skip.IDs, want)):
-			t.Fatalf("case %d %s: got set=%v ids=%q err=%v, want ids %q", i, raw, rf.Skip.Set, rf.Skip.IDs, err, want)
+		case ok && (err != nil || rf.Skip == nil || !slices.Equal([]string(rf.Skip), want)):
+			t.Fatalf("case %d %s: got %q (nil %v) err=%v, want %q", i, raw, rf.Skip, rf.Skip == nil, err, want)
 		case !ok && !errors.Is(err, errSkipList):
-			t.Fatalf("case %d %s: got set=%v ids=%q err=%v, want refused", i, raw, rf.Skip.Set, rf.Skip.IDs, err)
+			t.Fatalf("case %d %s: got %q err=%v, want refused", i, raw, rf.Skip, err)
 		}
 	}
 	var absent ResultFile
-	if err := json.Unmarshal([]byte(`{"decision":"succeeded"}`), &absent); err != nil || absent.Skip.Set {
-		t.Fatalf("absent skip: set=%v err=%v, want unset", absent.Skip.Set, err)
+	if err := json.Unmarshal([]byte(`{"decision":"succeeded"}`), &absent); err != nil || absent.Skip != nil {
+		t.Fatalf("absent skip: %q err=%v, want nil", absent.Skip, err)
 	}
 }

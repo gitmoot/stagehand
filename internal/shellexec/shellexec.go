@@ -37,23 +37,29 @@ type ResultFile struct {
 	Skip SkipList `json:"skip"`
 }
 
-// SkipList is the result file's skip field. Set tells a present field, even
-// an empty list, from an absent one. Anything but a list of strings, null
-// included, does not decode.
-type SkipList struct {
-	Set bool
-	IDs []string
-}
+// SkipList is the result file's skip field: nil when the field is absent,
+// non-nil (possibly empty) when present. Anything but a list of strings
+// does not decode: null, a null item, any other value.
+type SkipList []string
 
 var errSkipList = errors.New("result file: skip must be a list of stage names")
 
-// UnmarshalJSON decodes a JSON list of strings. encoding/json calls it for
-// an explicit null too, which it refuses.
+// UnmarshalJSON decodes a JSON list of strings into a fresh slice, so a
+// repeated skip key never inherits items from an earlier one.
+// encoding/json calls it for an explicit null too, which it refuses.
 func (l *SkipList) UnmarshalJSON(raw []byte) error {
-	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) || json.Unmarshal(raw, &l.IDs) != nil {
+	var items []*string
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) || json.Unmarshal(raw, &items) != nil {
 		return errSkipList
 	}
-	l.Set = true
+	ids := make(SkipList, len(items))
+	for i, p := range items {
+		if p == nil {
+			return errSkipList
+		}
+		ids[i] = *p
+	}
+	*l = ids
 	return nil
 }
 
@@ -143,9 +149,9 @@ func (e Executor) Execute(ctx context.Context, job stage.Job) stage.Result {
 		res.Outcome = stage.Succeeded
 		if rf != nil {
 			res.Summary = rf.Summary
-			res.Skip = rf.Skip.IDs
+			res.Skip = rf.Skip
 		}
-	case rf.Skip.Set:
+	case rf.Skip != nil:
 		// Present, even empty: skip belongs only to a succeeding stage.
 		res.Outcome = stage.Failed
 		res.Summary = fmt.Sprintf("result file: skip needs a succeeded decision, not %q", rf.Decision)
