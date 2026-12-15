@@ -247,7 +247,10 @@ Unit files and an example config are in [`deploy/`](deploy/).
 - **A failed or blocked stage parks the run.** Stages that depend on it are skipped. Stages that
   don't depend on it still finish. The run ends as `failed` or `blocked`.
 - **`on_fail: continue`:** a stage with it that fails, once its `retry` attempts are spent
-  (including a timeout or an `interrupted` attempt), stays `failed` but does not park the run.
+  (a timeout included), stays `failed` but does not park the run.
+  - Only the stage's own failure counts. An attempt `interrupted` by a runner stop or crash, or a
+    stored skip list refused on read-back, parks the run at that stage as it would without
+    `on_fail`, and a resume reruns it.
   - The stages that need it run as if it had succeeded, without its output: an agent stage writes
     its `output` only when it succeeds, and a failed shell stage's files stay as it left them.
     An agent stage whose `inputs` name a missing file fails.
