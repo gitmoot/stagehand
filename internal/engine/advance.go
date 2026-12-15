@@ -138,7 +138,8 @@ func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, 
 	for _, st := range stages {
 		state[st.StageID] = st.State
 	}
-	held := heldBack(sp, stages)
+	passed := continuedPast(sp, stages)
+	held := heldBack(sp, stages, passed)
 	// A ready stage that a succeeded upstream stage said is not needed (#70)
 	// is recorded succeeded without running. In dependency order a waived
 	// stage's needs are settled before it is reached, so one pass skips a
@@ -152,7 +153,7 @@ func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, 
 			stg := &sp.Stages[i]
 			by, ok := waived[stg.ID]
 			st := byID[stg.ID]
-			if !ok || st == nil || !waivable(st) || !needsMet(stg.Needs, state) {
+			if !ok || st == nil || !waivable(st) || !needsMet(stg.Needs, state, passed) {
 				continue
 			}
 			if err := e.foldStage(ctx, st, store.StageSucceeded, "skipped: "+by+" said it is not needed", nil, nil); err != nil {
@@ -162,7 +163,8 @@ func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, 
 		}
 	}
 
-	// Start every pending stage whose needs all succeeded.
+	// Start every pending stage whose needs all succeeded (or failed with
+	// on_fail: continue).
 	waiting := false
 	for i := range stages {
 		st := &stages[i]
@@ -176,7 +178,7 @@ func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, 
 			}
 			continue
 		}
-		if !needsMet(stg.Needs, state) || held[st.StageID] {
+		if !needsMet(stg.Needs, state, passed) || held[st.StageID] {
 			continue
 		}
 		if st.LimitedUntil != nil && e.now().Before(*st.LimitedUntil) {
@@ -217,15 +219,16 @@ func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, 
 		return true, nil
 	}
 
-	// Nothing runs and nothing can start: settle.
+	// Nothing runs and nothing can start: settle. A stage that failed with
+	// on_fail: continue does not stop the run from succeeding.
 	allOK := true
 	for _, st := range stages {
-		if st.State != store.StageSucceeded {
+		if st.State != store.StageSucceeded && !passed[st.StageID] {
 			allOK = false
 		}
 	}
 	if allOK {
-		e.Log.Info("run succeeded", "run", run.ID)
+		e.Log.Info("run succeeded", "run", run.ID, "continued_past", len(passed))
 		if err := e.Store.FinishRun(ctx, run.ID, store.RunSucceeded, "", "", e.now()); err != nil {
 			return false, err
 		}
@@ -247,6 +250,9 @@ func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, 
 	var limitUntil time.Time
 	needsAttention := false
 	for _, st := range stages {
+		if passed[st.StageID] {
+			continue
+		}
 		switch st.State {
 		case store.StageFailed, store.StageCancelled:
 			final = store.RunFailed
@@ -272,6 +278,9 @@ func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, 
 		return false, e.Store.FinishRunSkipped(ctx, run.ID, limitStage, limitUntil, e.now())
 	}
 	for _, st := range stages {
+		if passed[st.StageID] {
+			continue
+		}
 		if st.State == store.StageFailed || st.State == store.StageBlocked || st.State == store.StageCancelled {
 			haltStage, haltReason = st.StageID, st.State+": "+st.Summary
 			break
@@ -410,20 +419,21 @@ func storedSkip(sp spec.Spec, from, raw string) ([]string, error) {
 	return skip, nil
 }
 
-// heldBack is every stage downstream of one that did not succeed. Within
+// heldBack is every stage downstream of one that did not succeed, other
+// than one that failed with on_fail: continue (passed). Within
 // one execution such a stage cannot have succeeded descendants, except
 // those a resume retained when a stage before them now fails, such as the
 // writer of a refused skip list. Those descendants must not let the stages
 // after them start: a stage waits for everything before it, not only for
 // its direct needs.
-func heldBack(sp spec.Spec, stages []store.RunStage) map[string]bool {
+func heldBack(sp spec.Spec, stages []store.RunStage, passed map[string]bool) map[string]bool {
 	var held map[string]bool
 	for _, st := range stages {
 		switch st.State {
 		case store.StagePending, store.StageRunning, store.StageSucceeded:
 			continue
 		}
-		if held[st.StageID] {
+		if held[st.StageID] || passed[st.StageID] {
 			continue
 		}
 		for _, id := range sp.Dependents(st.StageID) {
@@ -457,14 +467,34 @@ func anyWaivable(stages []store.RunStage, waived map[string]string) bool {
 	return false
 }
 
-// needsMet reports whether every stage in needs has succeeded.
-func needsMet(needs []string, state map[string]string) bool {
+// needsMet reports whether every stage in needs has succeeded, or failed
+// with on_fail: continue.
+func needsMet(needs []string, state map[string]string, passed map[string]bool) bool {
 	for _, n := range needs {
-		if state[n] != store.StageSucceeded {
+		if state[n] != store.StageSucceeded && !passed[n] {
 			return false
 		}
 	}
 	return true
+}
+
+// continuedPast is the stages that failed with on_fail: continue. For the
+// stages after them and for the run they count as done; they hold back
+// nothing and halt nothing.
+func continuedPast(sp spec.Spec, stages []store.RunStage) map[string]bool {
+	var passed map[string]bool
+	for _, st := range stages {
+		if st.State != store.StageFailed {
+			continue
+		}
+		if stg, ok := sp.Stage(st.StageID); ok && stg.ContinuesOnFailure() {
+			if passed == nil {
+				passed = map[string]bool{}
+			}
+			passed[st.StageID] = true
+		}
+	}
+	return passed
 }
 
 // start records a new attempt for st and launches it. launched reports
