@@ -29,6 +29,7 @@ stages:
     tools: [read, web_search]
     max_cost: 5
     timeout: 50m
+    on_fail: continue
   - id: write
     needs: [research]
     cmd: ./apply.sh
@@ -41,6 +42,9 @@ func TestValidSpecLoads(t *testing.T) {
 	}
 	if sp.Stages[1].Kind() != KindAgent || sp.Stages[0].Kind() != KindShell {
 		t.Error("kinds")
+	}
+	if !sp.Stages[1].ContinuesOnFailure() || sp.Stages[0].ContinuesOnFailure() {
+		t.Error("on_fail: continue not read")
 	}
 	if got := sp.Dependents("research"); strings.Join(got, ",") != "research,write" {
 		t.Errorf("Dependents = %v", got)
@@ -65,6 +69,8 @@ func TestInvalidSpecs(t *testing.T) {
 		{"max_running over limit", "name: p\nmax_running: 65\nstages:\n  - {id: a, cmd: x}\n", "max_running 65"},
 		{"reserved env", "name: p\nstages:\n  - {id: a, cmd: x, env_keys: [STAGEHAND_WORK]}\n", "reserved"},
 		{"retry too high", "name: p\nstages:\n  - {id: a, cmd: x, retry: 99}\n", "retry"},
+		{"on_fail value", "name: p\nstages:\n  - {id: a, cmd: x, on_fail: skip}\n", `on_fail "skip"`},
+		{"on_fail case", "name: p\nstages:\n  - {id: a, cmd: x, on_fail: Continue}\n", `on_fail "Continue"`},
 		{"short interval", "name: p\nschedule: {interval: 10s}\nstages:\n  - {id: a, cmd: x}\n", "shorter"},
 		{"jitter too big", "name: p\nschedule: {interval: 1h, jitter: 2h}\nstages:\n  - {id: a, cmd: x}\n", "jitter"},
 		{"agent without cap", "name: p\nstages:\n  - {id: a, agent: omp, prompt: x, output: o.json, timeout: 1m}\n", "max_cost"},

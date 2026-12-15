@@ -1003,6 +1003,24 @@ func (s *Store) RunCost(ctx context.Context, runID int64) (cost float64, in, out
 	return cost, in, out, err
 }
 
+// FailedStageIDs returns a run's failed stages in spec order.
+func (s *Store) FailedStageIDs(ctx context.Context, runID int64) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT stage_id FROM run_stages WHERE run_id=? AND state=? ORDER BY position`, runID, StageFailed)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
 func expectOne(res sql.Result, err error, what string) error {
 	if err != nil {
 		return err

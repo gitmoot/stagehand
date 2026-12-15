@@ -483,6 +483,8 @@ func (a *app) printRuns(runs []engine.RunSummary) error {
 			halt = r.HaltStage + ": " + r.HaltReason
 		case r.State == store.RunSkipped:
 			halt = r.HaltReason // a slot skipped before any stage ran
+		case len(r.FailedStages) > 0:
+			halt = "continued past failed " + strings.Join(r.FailedStages, ", ")
 		}
 		fmt.Fprintf(tw, "#%d\t%s\t%s\t%s\t%s\t%.2f\t%s\n", r.ID, r.Trigger, r.State, timeText(&r.CreatedAt), timeText(r.FinishedAt), r.Cost, halt)
 	}
@@ -495,6 +497,9 @@ func (a *app) printRun(d engine.RunDetail) error {
 		fmt.Fprintf(a.stdout, "halted at %s: %s\n", d.HaltStage, d.HaltReason)
 	} else if d.State == store.RunSkipped {
 		fmt.Fprintf(a.stdout, "halted: %s\n", d.HaltReason)
+	}
+	if len(d.FailedStages) > 0 {
+		fmt.Fprintf(a.stdout, "continued past failed stages (on_fail: continue): %s\n", strings.Join(d.FailedStages, ", "))
 	}
 	fmt.Fprintf(a.stdout, "started %s, finished %s, cost %.4f (%d in / %d out tokens)\n\n",
 		timeText(&d.CreatedAt), timeText(d.FinishedAt), d.Cost, d.InputTokens, d.OutputTokens)

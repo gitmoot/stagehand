@@ -310,8 +310,12 @@ func (e *Engine) Resume(ctx context.Context, runID int64, from string) (pipeline
 		reset[id] = true
 		rewound[id] = id != from
 	}
+	// A stage the run continued past (on_fail: continue) is settled: the
+	// stages after it already ran without it, so only --from it or a stage
+	// before it reruns it.
+	passed := continuedPast(sp, stages)
 	for _, st := range stages {
-		if st.State != store.StageSucceeded {
+		if st.State != store.StageSucceeded && !passed[st.StageID] {
 			reset[st.StageID] = true
 		}
 	}

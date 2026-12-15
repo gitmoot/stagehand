@@ -43,17 +43,20 @@ type PipelineStatus struct {
 
 // RunSummary is a run without its stage detail.
 type RunSummary struct {
-	ID           int64      `json:"id"`
-	Pipeline     string     `json:"pipeline"`
-	Trigger      string     `json:"trigger"`
-	State        string     `json:"state"`
-	CreatedAt    time.Time  `json:"created_at"`
-	FinishedAt   *time.Time `json:"finished_at"`
-	HaltStage    string     `json:"halt_stage,omitempty"`
-	HaltReason   string     `json:"halt_reason,omitempty"`
-	Cost         float64    `json:"cost"`
-	InputTokens  int64      `json:"input_tokens"`
-	OutputTokens int64      `json:"output_tokens"`
+	ID         int64      `json:"id"`
+	Pipeline   string     `json:"pipeline"`
+	Trigger    string     `json:"trigger"`
+	State      string     `json:"state"`
+	CreatedAt  time.Time  `json:"created_at"`
+	FinishedAt *time.Time `json:"finished_at"`
+	HaltStage  string     `json:"halt_stage,omitempty"`
+	HaltReason string     `json:"halt_reason,omitempty"`
+	// FailedStages: a succeeded run's stages that failed with
+	// on_fail: continue.
+	FailedStages []string `json:"failed_stages,omitempty"`
+	Cost         float64  `json:"cost"`
+	InputTokens  int64    `json:"input_tokens"`
+	OutputTokens int64    `json:"output_tokens"`
 	// Event is set for event-triggered runs.
 	Event *EventRef `json:"event,omitempty"`
 	// FilesDeletedAt: the run's files and payload were deleted (retention).
@@ -200,6 +203,12 @@ func (e *Engine) summarize(ctx context.Context, r store.Run) (RunSummary, error)
 		ID: r.ID, Pipeline: r.Pipeline, Trigger: r.Trigger, State: r.State, CreatedAt: r.CreatedAt,
 		FinishedAt: r.FinishedAt, HaltStage: r.HaltStage, HaltReason: r.HaltReason,
 		Cost: cost, InputTokens: in, OutputTokens: out, FilesDeletedAt: r.FilesDeletedAt, LimitedUntil: r.LimitedUntil,
+	}
+	if r.State == store.RunSucceeded {
+		// A run succeeds with a failed stage only past on_fail: continue.
+		if sum.FailedStages, err = e.Store.FailedStageIDs(ctx, r.ID); err != nil {
+			return RunSummary{}, err
+		}
 	}
 	if r.EventID != 0 {
 		ev, err := e.Store.GetEvent(ctx, r.EventID)

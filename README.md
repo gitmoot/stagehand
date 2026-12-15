@@ -70,6 +70,7 @@ stages:
 | `cwd` | Absolute working directory. Default: the run's work directory |
 | `timeout` | Time limit, as a Go duration. Default: `1h` for shell stages |
 | `retry` | How many extra attempts a failed stage gets (0–10). A failed attempt is re-run immediately, with no delay. A usage limit never uses it (see [How a run works](#how-a-run-works)) |
+| `on_fail` | `continue`: once its retries are spent, a failure does not park the run (see [How a run works](#how-a-run-works)). Unset: it parks the run |
 | `env_keys` | Variables the stage may see, taken from `env_file` first, then `env`. Nothing else is passed |
 
 Agent stage keys (`agent: omp`):
@@ -207,8 +208,8 @@ Unit files and an example config are in [`deploy/`](deploy/).
 
 ## How a run works
 
-- **Order:** a stage starts once every stage in its `needs` has succeeded. Stages that don't
-  depend on each other run at the same time.
+- **Order:** a stage starts once every stage in its `needs` has succeeded (or failed with
+  `on_fail: continue`). Stages that don't depend on each other run at the same time.
 - **Shell stages:**
   - The command runs as `sh -c` in its own process group, with an **exact** environment.
   - A timeout or cancel kills the whole group.
@@ -245,10 +246,21 @@ Unit files and an example config are in [`deploy/`](deploy/).
   - the variables in its `env_keys`, and nothing else.
 - **A failed or blocked stage parks the run.** Stages that depend on it are skipped. Stages that
   don't depend on it still finish. The run ends as `failed` or `blocked`.
+- **`on_fail: continue`:** a stage with it that fails, once its `retry` attempts are spent
+  (including a timeout or an `interrupted` attempt), stays `failed` but does not park the run.
+  - The stages that need it run as if it had succeeded, without its output: an agent stage writes
+    its `output` only when it succeeds, and a failed shell stage's files stay as it left them.
+    An agent stage whose `inputs` name a missing file fails.
+  - If every other stage succeeds, the run ends `succeeded`. `stagehand runs`, `stagehand show`
+    and the status JSON list such stages as `failed_stages`. A succeeded event run's files are
+    deleted as usual, logs included; the attempt's summary stays.
+  - If something else parks the run, it is failed or blocked at that stage, never at this one.
+  - A blocked result, a usage limit and a cancel act as they do without it.
 - **Resume:** `stagehand resume <run> [--from <stage>]` reruns these stages, keeping the rest:
   - the given stage (by default, the one the run stopped on);
   - every stage that depends on it;
-  - every stage that hasn't succeeded.
+  - every stage that hasn't succeeded, except one the run continued past (`on_fail: continue`):
+    the stages after it already ran without it.
 
   A resumed stage gets a fresh `retry` budget.
 - **Usage limits:** when omp ends an agent stage on a provider usage limit that states how long
@@ -523,6 +535,9 @@ version
   ]
 }
 ```
+
+A succeeded run that went on past failed stages (`on_fail: continue`) lists them, in spec order,
+as `"failed_stages": ["animate_2"]`; the key is absent otherwise.
 
 `active_run_ids` lists every running run of the pipeline, oldest first, and `max_running` is how
 many may run at once. `active_run_id` is the first of `active_run_ids` (or `null`), kept for

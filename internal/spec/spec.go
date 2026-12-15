@@ -41,6 +41,10 @@ const DefaultTimeout = time.Hour
 // MaxRetry bounds retry so a typo cannot loop a broken stage for hours.
 const MaxRetry = 10
 
+// OnFailContinue is the on_fail value that lets the run go on past the
+// stage's failure (see Stage.OnFail).
+const OnFailContinue = "continue"
+
 // MinInterval stops a schedule from hot-looping.
 const MinInterval = time.Minute
 
@@ -116,6 +120,10 @@ type Stage struct {
 	Timeout string   `yaml:"timeout,omitempty"`
 	Retry   int      `yaml:"retry,omitempty"`
 	EnvKeys []string `yaml:"env_keys,omitempty"`
+	// OnFail "continue": once its retries are spent, the stage's failure
+	// does not park the run. The stages that need it run, and the run can
+	// still succeed. Unset: a failure parks the run.
+	OnFail string `yaml:"on_fail,omitempty"`
 
 	// Shell stage.
 	Cmd string `yaml:"cmd,omitempty"`
@@ -300,6 +308,10 @@ func (sc Schedule) Durations() (interval, jitter time.Duration, at time.Time) {
 	return interval, jitter, at
 }
 
+// ContinuesOnFailure reports whether the run goes on past this stage's
+// failure (on_fail: continue).
+func (st Stage) ContinuesOnFailure() bool { return st.OnFail == OnFailContinue }
+
 func (st Stage) validate() []error {
 	var errs []error
 	add := func(format string, args ...any) { errs = append(errs, fmt.Errorf(format, args...)) }
@@ -311,6 +323,9 @@ func (st Stage) validate() []error {
 	}
 	if st.Retry < 0 || st.Retry > MaxRetry {
 		add("retry %d must be between 0 and %d", st.Retry, MaxRetry)
+	}
+	if st.OnFail != "" && st.OnFail != OnFailContinue {
+		add("on_fail %q must be %s (or unset)", st.OnFail, OnFailContinue)
 	}
 	for _, k := range st.EnvKeys {
 		if err := validEnvKey(k); err != nil {
