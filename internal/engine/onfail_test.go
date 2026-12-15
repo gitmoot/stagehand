@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/gitmoot/stagehand/internal/store"
@@ -96,6 +97,65 @@ func TestOnFailContinueResumeFromTheStageRerunsIt82(t *testing.T) {
 		if got := h.ex.callCount(id); got != n {
 			t.Errorf("stage %s ran %d times, want %d", id, got, n)
 		}
+	}
+}
+
+// A stage whose attempt a runner stop interrupted did not fail on its own:
+// the run parks at it as without on_fail, the stages after it never start,
+// and a resume reruns it (#84).
+func TestOnFailContinueDoesNotCoverARunnerStop84(t *testing.T) {
+	h := newHarness(t, map[string][]string{"s1": {"hang", "ok"}})
+	h.ex.started = make(chan string, 10)
+	h.add(shards, false)
+	id := h.start("p")
+	ctx, cancel := context.WithCancel(context.Background())
+	errc := make(chan error)
+	go func() { errc <- h.eng.Loop(ctx, LoopOptions{}) }()
+	for s := range h.ex.started {
+		if s == "s1" {
+			break
+		}
+	}
+	cancel()
+	<-errc
+	// The next runner continues the run.
+	d := h.runToEnd(id)
+	if d.State != store.RunFailed || d.HaltStage != "s1" || !strings.Contains(d.HaltReason, "interrupted") {
+		t.Fatalf("run %s at %q (%s), want failed at s1 as interrupted", d.State, d.HaltStage, d.HaltReason)
+	}
+	if h.ex.callCount("build") != 0 || h.ex.callCount("after") != 0 {
+		t.Fatalf("stages after an interrupted s1 ran: %v", h.ex.calls)
+	}
+	if _, err := h.eng.Resume(context.Background(), id, ""); err != nil {
+		t.Fatal(err)
+	}
+	d = h.runToEnd(id)
+	if d.State != store.RunSucceeded || d.FailedStages != nil || h.ex.callCount("s1") != 2 {
+		t.Fatalf("after resume: %s, failed_stages %v, s1 ran %d times; want succeeded, none, 2", d.State, d.FailedStages, h.ex.callCount("s1"))
+	}
+}
+
+// The same for an attempt a crash left running, which Recover marks
+// interrupted.
+func TestOnFailContinueDoesNotCoverACrash84(t *testing.T) {
+	h := newHarness(t, nil)
+	h.add("name: p\nstages:\n  - {id: a, cmd: x, on_fail: continue, retry: 3}\n  - {id: b, cmd: x, needs: [a]}\n", false)
+	id := h.start("p")
+	ctx := context.Background()
+	stages, _ := h.eng.Store.ListStages(ctx, id)
+	st := stages[0]
+	st.Attempts = 1
+	now := h.now
+	st.StartedAt = &now
+	if err := h.eng.Store.StartAttempt(ctx, st, store.Attempt{RunID: id, StageID: "a", Attempt: 1, LogPath: "x", StartedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.eng.Recover(ctx); err != nil {
+		t.Fatal(err)
+	}
+	d := h.runToEnd(id)
+	if d.State != store.RunFailed || d.HaltStage != "a" || h.ex.callCount("b") != 0 {
+		t.Fatalf("run %s at %q, b ran %d times; want failed at a and b not run", d.State, d.HaltStage, h.ex.callCount("b"))
 	}
 }
 

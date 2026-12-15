@@ -304,6 +304,10 @@ func (e *Engine) Resume(ctx context.Context, runID int64, from string) (pipeline
 	if err != nil {
 		return "", err
 	}
+	attempts, err := e.Store.ListAttempts(ctx, runID)
+	if err != nil {
+		return "", err
+	}
 	reset := map[string]bool{}
 	rewound := map[string]bool{}
 	for _, id := range sp.Dependents(from) {
@@ -313,7 +317,7 @@ func (e *Engine) Resume(ctx context.Context, runID int64, from string) (pipeline
 	// A stage the run continued past (on_fail: continue) is settled: the
 	// stages after it already ran without it, so only --from it or a stage
 	// before it reruns it.
-	passed := continuedPast(sp, stages)
+	passed := continuedPast(sp, stages, latestAttempts(attempts))
 	for _, st := range stages {
 		if st.State != store.StageSucceeded && !passed[st.StageID] {
 			reset[st.StageID] = true

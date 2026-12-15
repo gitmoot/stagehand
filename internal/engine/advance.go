@@ -35,12 +35,7 @@ func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, 
 	if err != nil {
 		return true, err
 	}
-	latest := map[string]store.Attempt{}
-	for _, a := range attempts {
-		if cur, ok := latest[a.StageID]; !ok || a.Attempt > cur.Attempt {
-			latest[a.StageID] = a
-		}
-	}
+	latest := latestAttempts(attempts)
 
 	if run.CancelRequested {
 		e.mu.Lock()
@@ -138,7 +133,7 @@ func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, 
 	for _, st := range stages {
 		state[st.StageID] = st.State
 	}
-	passed := continuedPast(sp, stages)
+	passed := continuedPast(sp, stages, latest)
 	held := heldBack(sp, stages, passed)
 	// A ready stage that a succeeded upstream stage said is not needed (#70)
 	// is recorded succeeded without running. In dependency order a waived
@@ -478,13 +473,33 @@ func needsMet(needs []string, state map[string]string, passed map[string]bool) b
 	return true
 }
 
+// latestAttempts is each stage's newest attempt.
+func latestAttempts(attempts []store.Attempt) map[string]store.Attempt {
+	latest := map[string]store.Attempt{}
+	for _, a := range attempts {
+		if cur, ok := latest[a.StageID]; !ok || a.Attempt > cur.Attempt {
+			latest[a.StageID] = a
+		}
+	}
+	return latest
+}
+
 // continuedPast is the stages that failed with on_fail: continue. For the
 // stages after them and for the run they count as done; they hold back
 // nothing and halt nothing.
-func continuedPast(sp spec.Spec, stages []store.RunStage) map[string]bool {
+//
+// Only a stage whose own last attempt failed counts (#84). A stage failed
+// for any other reason (its attempt interrupted by a runner stop or crash,
+// no record of its attempt, a refused stored skip list) did not get its
+// chance to run, so it parks the run as it would without on_fail, and a
+// resume reruns it.
+func continuedPast(sp spec.Spec, stages []store.RunStage, latest map[string]store.Attempt) map[string]bool {
 	var passed map[string]bool
 	for _, st := range stages {
 		if st.State != store.StageFailed {
+			continue
+		}
+		if a, ok := latest[st.StageID]; !ok || a.Attempt != st.Attempts || a.State != store.AttemptFailed {
 			continue
 		}
 		if stg, ok := sp.Stage(st.StageID); ok && stg.ContinuesOnFailure() {
