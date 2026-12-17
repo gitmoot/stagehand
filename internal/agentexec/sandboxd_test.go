@@ -393,10 +393,11 @@ func TestSandboxdAmbiguousCreateIsCleanedUp(t *testing.T) {
 	}
 }
 
-// A draining sandboxd (gitmoot/sandboxd#98) started nothing: the attempt is
-// deferred for sandboxd's Retry-After (kept within bounds, 30s without one),
-// not failed, and its record is released at once because the outcome is
-// definite. Any other 503 stays an ordinary failure with the outcome unknown.
+// A draining sandboxd (gitmoot/sandboxd#98), or one below its memory floor,
+// started nothing: the attempt is deferred for sandboxd's Retry-After (kept
+// within bounds, 30s without one), not failed, and its record is released at
+// once because the outcome is definite. Any other 503 stays an ordinary
+// failure with the outcome unknown.
 func TestSandboxdDrainingCreateDefersTheAttempt(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -409,7 +410,8 @@ func TestSandboxdDrainingCreateDefersTheAttempt(t *testing.T) {
 		{"tiny retry-after", map[string]string{"X-Sandboxd-Refusal": "draining", "Retry-After": "1"}, stage.Deferred, 5 * time.Second},
 		{"huge retry-after", map[string]string{"X-Sandboxd-Refusal": "draining", "Retry-After": "86400"}, stage.Deferred, 5 * time.Minute},
 		{"date retry-after", map[string]string{"X-Sandboxd-Refusal": "draining", "Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"}, stage.Deferred, 30 * time.Second},
-		{"other refusal", map[string]string{"X-Sandboxd-Refusal": "memory-floor", "Retry-After": "30"}, stage.Failed, 0},
+		{"memory floor", map[string]string{"X-Sandboxd-Refusal": "memory-floor"}, stage.Deferred, 30 * time.Second},
+		{"state unavailable", map[string]string{"X-Sandboxd-Refusal": "state-unavailable", "Retry-After": "30"}, stage.Failed, 0},
 		{"no refusal", map[string]string{"Retry-After": "30"}, stage.Failed, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
