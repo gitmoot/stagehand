@@ -36,6 +36,9 @@ const (
 	refusedRetryMax     = 5 * time.Minute
 )
 
+// drainSlack is what DeferLimit allows beyond the instance's VM lifetime.
+const drainSlack = createWindow + settleMargin + 5*time.Minute
+
 // refusedWait is how long to wait after a refusal that started nothing.
 func refusedWait(retryAfter time.Duration) time.Duration {
 	if retryAfter <= 0 {
@@ -245,6 +248,19 @@ func (s Sandboxd) Run(ctx context.Context, req Request, onLine func([]byte)) (in
 		return code, nil // the caller reports why it stopped
 	}
 	return code, err
+}
+
+// DeferLimit is how long a stage may keep being refused with nothing started
+// before it fails (#90). sandboxd drains until its live VMs end, and no VM of
+// the instance outlives MaxTTL, so a drain ends within MaxTTL plus the time
+// to restart; drainSlack covers that, the create window and the cleanup
+// sweep's settle margin.
+func (s Sandboxd) DeferLimit() time.Duration {
+	ttl := s.MaxTTL
+	if ttl <= 0 {
+		ttl = time.Hour
+	}
+	return ttl + drainSlack
 }
 
 // MaxConcurrent is the configured parallelism: the shared run gateway admits

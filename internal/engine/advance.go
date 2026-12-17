@@ -322,7 +322,9 @@ func (e *Engine) foldDeferred(run store.Run, st *store.RunStage, a store.Attempt
 
 // deferredStreakStart is when the unbroken run of deferred attempts ending
 // with a began: the start of the earliest of them, counting only attempts
-// after number base (the last resume gives the stage a fresh limit).
+// after number base (the last resume gives the stage a fresh limit). An
+// attempt that started more than deferGap after the time its predecessor
+// asked for breaks the streak: the time between was not spent trying.
 func deferredStreakStart(attempts []store.Attempt, stageID string, base int, a store.Attempt) time.Time {
 	since := a.StartedAt
 	byNumber := map[int]store.Attempt{}
@@ -331,12 +333,16 @@ func deferredStreakStart(attempts []store.Attempt, stageID string, base int, a s
 			byNumber[x.Attempt] = x
 		}
 	}
+	next := a
 	for n := a.Attempt - 1; n > base; n-- {
 		x, ok := byNumber[n]
 		if !ok || x.State != store.AttemptDeferred {
 			return since
 		}
-		since = x.StartedAt
+		if x.LimitedUntil == nil || next.StartedAt.Sub(*x.LimitedUntil) > deferGap {
+			return since
+		}
+		since, next = x.StartedAt, x
 	}
 	return since
 }

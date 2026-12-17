@@ -206,11 +206,13 @@ agent:
   memory-floor`. stagehand records such an attempt as `deferred`, not `failed`. The stage stays pending, takes no
   slot meanwhile, and tries again after sandboxd's `Retry-After` (30 s without one, kept between 5 s
   and 5 min). Deferred attempts never use the stage's `retry`, and the attempt's time limit starts
-  again with each try. If sandboxd keeps refusing for an hour without a break, the stage fails and
-  parks the run, even with `on_fail: continue`, since the runner is at fault and not the stage. A
-  resume gives it a fresh hour. Any other refusal (`state-unavailable`, another value, or a 503
-  without one) is an ordinary failure, and so is a `409` capacity refusal right after a
-  memory-floor one.
+  again with each try. A drain lasts at most until the instance's longest VM ends, so if sandboxd
+  keeps refusing for longer than `max_ttl` plus 15 minutes (1 h 15 min by default), the stage fails
+  and parks the run, even with `on_fail: continue`, since the runner is at fault and not the stage.
+  Only time spent trying counts: a retry that starts more than 5 minutes after its requested time
+  (the runner was down, or no slot was free) starts the count again, and so does a resume. Any
+  other refusal (`state-unavailable`, another value, or a 503 without one) is an ordinary failure,
+  and so is a `409` capacity refusal right after a memory-floor one.
 - **Crash recovery:** the sandbox job id is recorded before the VM is requested. Cleanup finds
   VMs by that id in the instance's inventory, so even a VM whose create response was lost gets
   destroyed.
@@ -261,7 +263,7 @@ Unit files and an example config are in [`deploy/`](deploy/).
   (a timeout included), stays `failed` but does not park the run.
   - Only the stage's own failure counts. An attempt `interrupted` by a runner stop or crash, a
     stored skip list refused on read-back, or a backend that kept refusing to start the stage
-    (sandboxd refusing for over an hour) parks the run at that stage as it would without
+    (sandboxd refusing for longer than any of its VMs can live) parks the run at that stage as it would without
     `on_fail`, and a resume reruns it.
   - The stages that need it run as if it had succeeded, without its output: an agent stage writes
     its `output` only when it succeeds, and a failed shell stage's files stay as it left them.

@@ -105,3 +105,19 @@ func TestEndlessDeferralFailsTheStageAndParksTheRun(t *testing.T) {
 		t.Fatalf("after resume: run %s at %q (%s), want succeeded", d.State, d.HaltStage, d.HaltReason)
 	}
 }
+
+// Only time spent trying counts toward DeferLimit (#91): a retry long after
+// its requested time (the runner was down for hours) starts a new streak
+// instead of failing the stage on its first refusal back.
+func TestDeferralStreakRestartsAfterTheRunnerWasDown91(t *testing.T) {
+	h := newLimitHarness(t, map[string][]string{"r": {"defer", "defer", "ok"}})
+	h.eng.DeferLimit = time.Minute
+	h.add("name: p\nstages:\n"+agentStage("r", ""), false)
+	id := h.start("p")
+	h.untilDeferred(id, "r")         // attempt 1 at 0s, retry at 30s
+	h.now = h.now.Add(2 * time.Hour) // the runner was down
+	h.untilDeferred(id, "r")         // attempt 2: a new streak, not over the limit
+	if d := h.runToEnd(id); d.State != store.RunSucceeded {
+		t.Fatalf("run %s at %q (%s), want succeeded", d.State, d.HaltStage, d.HaltReason)
+	}
+}

@@ -31,8 +31,15 @@ const DefaultPoll = 5 * time.Second
 const DefaultUsageLimitWait = 2 * time.Minute
 
 // DefaultDeferLimit is how long a stage keeps trying again while its
-// execution backend refuses to start it (sandboxd draining) before it fails.
+// execution backend refuses to start it (sandboxd draining) before it fails,
+// when the backend sets no limit of its own.
 const DefaultDeferLimit = time.Hour
+
+// deferGap is how much later than its requested time a deferred stage may
+// try again with its refusals still counted as one unbroken streak. A longer
+// gap (the runner was down, or no slot was free) starts a new streak, so
+// only time spent trying counts toward DeferLimit (#91).
+const deferGap = 5 * time.Minute
 
 var (
 	errCancelled = errors.New("cancelled by operator")
@@ -60,7 +67,8 @@ type Engine struct {
 	UsageLimitWait time.Duration
 	// DeferLimit is how long a stage's attempts may keep being deferred
 	// (the backend started nothing) before the stage fails. Zero means
-	// DefaultDeferLimit.
+	// DefaultDeferLimit. The sandboxd backend sets it from its VM lifetime
+	// (agentexec.Sandboxd.DeferLimit), which bounds a drain.
 	DeferLimit time.Duration
 
 	mu       sync.Mutex
