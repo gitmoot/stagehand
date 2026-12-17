@@ -231,16 +231,125 @@ type Process struct {
 }
 
 // Exec runs a command and streams its output. It returns the exit code.
-// Cancelling ctx makes sandboxd destroy the VM.
+// Cancelling ctx makes sandboxd destroy the VM. A cut stream is an error
+// (*CutError): an untagged command cannot be reached again.
 func (c *Client) Exec(ctx context.Context, sb Sandbox, p Process, stdout, stderr io.Writer) (int, error) {
-	payload, err := json.Marshal(map[string]any{"process": p, "stdin": false})
+	var got received
+	return c.start(ctx, sb, p, "", &got, stdout, stderr)
+}
+
+// Attach makes ExecAttached's command re-attachable (sandboxd v0.7.0,
+// docs/compatibility.md "Re-attaching a strict process").
+type Attach struct {
+	// Tag names the command in the VM: 1-64 characters of [a-z0-9-].
+	Tag string
+	// Window is how long to keep re-attaching after a cut stream. sandboxd
+	// keeps a finished command's output for 10 minutes after its end event
+	// was written, so Window must stay below that.
+	Window time.Duration
+	// Wait is the first pause before re-attaching; it doubles up to
+	// maxAttachWait. Zero means one second.
+	Wait time.Duration
+	// Note, if set, is told what happened in a sentence: each cut stream,
+	// or an image that cannot re-attach.
+	Note func(string)
+}
+
+const maxAttachWait = 10 * time.Second
+
+// ExecAttached is Exec for a command that survives its stream: it runs
+// under a.Tag, and when its stream is cut without the command's end event
+// (sandboxd restarting), it re-attaches with process.Process/Connect from
+// the bytes already received on each stream, so output is neither lost nor
+// repeated. It gives up a.Window after the first cut. An image that cannot
+// keep tagged commands (built before sandboxd v0.7.0) runs it untagged, as
+// Exec does.
+func (c *Client) ExecAttached(ctx context.Context, sb Sandbox, p Process, a Attach, stdout, stderr io.Writer) (int, error) {
+	var got received
+	code, err := c.start(ctx, sb, p, a.Tag, &got, stdout, stderr)
+	if se := (*StreamError)(nil); errors.As(err, &se) && se.Code == "unimplemented" && got == (received{}) {
+		if a.Note != nil {
+			a.Note("the sandbox image cannot re-attach a command (built before sandboxd v0.7.0); running it untagged")
+		}
+		return c.start(ctx, sb, p, "", &got, stdout, stderr)
+	}
+	wait := a.Wait
+	if wait <= 0 {
+		wait = time.Second
+	}
+	var deadline time.Time
+	for {
+		if cut := (*CutError)(nil); !errors.As(err, &cut) || ctx.Err() != nil {
+			return code, err
+		}
+		if deadline.IsZero() {
+			deadline = time.Now().Add(a.Window)
+		} else if !time.Now().Before(deadline) {
+			return 0, fmt.Errorf("%w; gave up re-attaching after %s", err, a.Window)
+		}
+		if a.Note != nil {
+			a.Note(fmt.Sprintf("%v; re-attaching from stdout byte %d, stderr byte %d", err, got.stdout, got.stderr))
+		}
+		t := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return 0, err
+		case <-t.C:
+		}
+		wait = min(wait*2, maxAttachWait)
+		code, err = c.connect(ctx, sb, a.Tag, &got, stdout, stderr)
+	}
+}
+
+// received counts the output bytes delivered so far on each stream, over
+// every stream of one command.
+type received struct{ stdout, stderr int64 }
+
+// CutError is a stream that ended without the command's end event: the
+// command may still run (sandboxd went away), and a tagged one can be
+// re-attached.
+type CutError struct{ Err error }
+
+func (e *CutError) Error() string { return "sandboxd exec: stream cut: " + e.Err.Error() }
+func (e *CutError) Unwrap() error { return e.Err }
+
+// StreamError is the error code a stream ended with, such as not_found or
+// unavailable.
+type StreamError struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+func (e *StreamError) Error() string { return e.Code + ": " + e.Message }
+
+func (c *Client) start(ctx context.Context, sb Sandbox, p Process, tag string, got *received, stdout, stderr io.Writer) (int, error) {
+	body := map[string]any{"process": p, "stdin": false}
+	if tag != "" {
+		body["tag"] = tag
+	}
+	return c.stream(ctx, sb, "/process.Process/Start", body, tag != "", got, stdout, stderr)
+}
+
+func (c *Client) connect(ctx context.Context, sb Sandbox, tag string, got *received, stdout, stderr io.Writer) (int, error) {
+	body := map[string]any{"process": map[string]string{"tag": tag}, "stdoutOffset": got.stdout, "stderrOffset": got.stderr}
+	return c.stream(ctx, sb, "/process.Process/Connect", body, true, got, stdout, stderr)
+}
+
+// stream sends one Connect-JSON request and reads the process stream it
+// answers. For a re-attachable request (a tagged Start, or Connect), not
+// reaching sandboxd at all, or a 502/503/504 from it, is a cut too: the
+// daemon may be restarting, and a Connect that finds no such command
+// answers not_found.
+func (c *Client) stream(ctx context.Context, sb Sandbox, route string, body any, reattachable bool, got *received, stdout, stderr io.Writer) (int, error) {
+	payload, err := json.Marshal(body)
 	if err != nil {
 		return 0, err
 	}
 	frame := make([]byte, 5+len(payload))
 	binary.BigEndian.PutUint32(frame[1:5], uint32(len(payload)))
 	copy(frame[5:], payload)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/process.Process/Start", bytes.NewReader(frame))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+route, bytes.NewReader(frame))
 	if err != nil {
 		return 0, err
 	}
@@ -251,14 +360,25 @@ func (c *Client) Exec(ctx context.Context, sb Sandbox, p Process, stdout, stderr
 	req.Header.Set("Connect-Protocol-Version", "1")
 	resp, err := c.http().Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("sandboxd exec: %w", err)
+		err = fmt.Errorf("sandboxd exec: %w", err)
+		if reattachable && ctx.Err() == nil {
+			return 0, &CutError{err}
+		}
+		return 0, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return 0, fmt.Errorf("sandboxd exec: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		err := fmt.Errorf("sandboxd exec: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		switch resp.StatusCode {
+		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			if reattachable {
+				return 0, &CutError{err}
+			}
+		}
+		return 0, err
 	}
-	return readStream(resp.Body, stdout, stderr)
+	return readStream(resp.Body, got, stdout, stderr)
 }
 
 type streamEvent struct {
@@ -280,7 +400,10 @@ type streamEvent struct {
 	} `json:"event"`
 }
 
-func readStream(r io.Reader, stdout, stderr io.Writer) (int, error) {
+// readStream reads a process stream to its end. It reports a stream that
+// ends without the process's end event as a *CutError, and counts the
+// output bytes it delivers in got.
+func readStream(r io.Reader, got *received, stdout, stderr io.Writer) (int, error) {
 	var (
 		exitCode int
 		ended    bool
@@ -289,9 +412,9 @@ func readStream(r io.Reader, stdout, stderr io.Writer) (int, error) {
 	for {
 		if _, err := io.ReadFull(r, header[:]); err != nil {
 			if errors.Is(err, io.EOF) {
-				return 0, errors.New("sandboxd exec: stream ended without a terminal frame")
+				return 0, &CutError{errors.New("ended without a terminal frame")}
 			}
-			return 0, fmt.Errorf("sandboxd exec: read stream: %w", err)
+			return 0, &CutError{fmt.Errorf("read stream: %w", err)}
 		}
 		flag, n := header[0], binary.BigEndian.Uint32(header[1:])
 		if n > 64<<20 {
@@ -299,17 +422,26 @@ func readStream(r io.Reader, stdout, stderr io.Writer) (int, error) {
 		}
 		data := make([]byte, n)
 		if _, err := io.ReadFull(r, data); err != nil {
-			return 0, fmt.Errorf("sandboxd exec: read frame: %w", err)
+			return 0, &CutError{fmt.Errorf("read frame: %w", err)}
 		}
 		if flag&1 != 0 {
 			return 0, errors.New("sandboxd exec: compressed frames are not supported")
 		}
 		if flag&2 != 0 { // end of stream
 			if d := strings.TrimSpace(string(data)); d != "" && d != "{}" {
-				return 0, fmt.Errorf("sandboxd exec: %s", truncate(data))
+				var end struct {
+					Error *StreamError `json:"error"`
+				}
+				if json.Unmarshal(data, &end) != nil || end.Error == nil || end.Error.Code == "" {
+					return 0, fmt.Errorf("sandboxd exec: %s", truncate(data))
+				}
+				if end.Error.Code == "unavailable" {
+					return 0, &CutError{end.Error}
+				}
+				return 0, fmt.Errorf("sandboxd exec: %w", end.Error)
 			}
 			if !ended {
-				return 0, errors.New("sandboxd exec: stream ended without a process result")
+				return 0, &CutError{errors.New("ended without a process result")}
 			}
 			return exitCode, nil
 		}
@@ -323,9 +455,13 @@ func readStream(r io.Reader, stdout, stderr io.Writer) (int, error) {
 				if _, err := stdout.Write(e.Data.Stdout); err != nil {
 					return 0, err
 				}
+				got.stdout += int64(len(e.Data.Stdout))
 			}
-			if len(e.Data.Stderr) > 0 && stderr != nil {
-				_, _ = stderr.Write(e.Data.Stderr)
+			if len(e.Data.Stderr) > 0 {
+				if stderr != nil {
+					_, _ = stderr.Write(e.Data.Stderr)
+				}
+				got.stderr += int64(len(e.Data.Stderr))
 			}
 		case e.End != nil:
 			if !e.End.Exited {

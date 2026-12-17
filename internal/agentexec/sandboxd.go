@@ -36,6 +36,15 @@ const (
 	refusedRetryMax     = 5 * time.Minute
 )
 
+// A cut omp stream (sandboxd restarting with its VMs kept) is re-attached for
+// up to reattachWindow, pausing reattachWait at first. The window covers a
+// restart and stays below the 10 minutes sandboxd keeps a finished command's
+// output after its end event was written. Variables for tests.
+var (
+	reattachWindow = 5 * time.Minute
+	reattachWait   = time.Second
+)
+
 // drainSlack is what DeferLimit allows beyond the instance's VM lifetime.
 const drainSlack = createWindow + settleMargin + 5*time.Minute
 
@@ -234,12 +243,20 @@ func (s Sandboxd) Run(ctx context.Context, req Request, onLine func([]byte)) (in
 	}
 
 	lines := &lineWriter{onLine: onLine}
-	code, err = s.Client.Exec(ctx, sb, sandboxd.Process{
+	note := func(msg string) {
+		if req.Stderr != nil {
+			fmt.Fprintf(req.Stderr, "stagehand: sandbox %s: %s\n", sb.ID, msg)
+		}
+		if s.Log != nil {
+			s.Log.Warn("sandbox exec: "+msg, "sandbox", sb.ID, "job", jobID)
+		}
+	}
+	code, err = s.Client.ExecAttached(ctx, sb, sandboxd.Process{
 		Cmd:  s.GuestOmp,
 		Args: req.Args,
 		Dir:  guestWork,
 		Env:  env,
-	}, lines, req.Stderr)
+	}, sandboxd.Attach{Tag: jobID, Window: reattachWindow, Wait: reattachWait, Note: note}, lines, req.Stderr)
 	lines.flush()
 	if s.Log != nil {
 		s.Log.Info("sandbox run finished", "sandbox", sb.ID, "exit", code, "model_requests", gw.Requests(), "err", err)
