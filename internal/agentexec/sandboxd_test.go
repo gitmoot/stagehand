@@ -47,6 +47,27 @@ type fakeSandboxd struct {
 	// ompHook, if set, runs when omp starts, with the env it was given.
 	ompHook func(env map[string]any)
 	nextID  int
+	// ompStderr, if set, is omp's first output, on stderr.
+	ompStderr string
+	// cuts[i], if set, cuts the i-th omp stream (0 is Start, then each
+	// Connect that streams) after the given count of output chunks of the
+	// whole run, ending it without an end event (EOF, or the unavailable
+	// code of a clean sandboxd shutdown).
+	cuts []fakeCut
+	// untaggable answers a tagged Start with unimplemented (an image built
+	// before sandboxd v0.7.0).
+	untaggable bool
+	// connectFails answers the next Connects in turn: "503" (sandboxd still
+	// down), "drop" (connection closed, no answer), or a Connect error code.
+	connectFails []string
+	tags         []string   // the tag of each omp Start ("" if untagged)
+	connects     [][2]int64 // stdout and stderr offsets of each Connect
+	ompStreams   int        // omp streams served (Start and Connect)
+}
+
+type fakeCut struct {
+	after       int
+	unavailable bool
 }
 
 func (f *fakeSandboxd) liveCount() int {
@@ -132,44 +153,140 @@ func (f *fakeSandboxd) handler() http.Handler {
 		raw, _ := io.ReadAll(r.Body)
 		var req struct {
 			Process map[string]any `json:"process"`
+			Tag     string         `json:"tag"`
 		}
 		json.Unmarshal(raw[5:], &req)
 		f.mu.Lock()
 		f.execs = append(f.execs, req.Process)
+		omp := req.Process["cmd"] == "/opt/omp"
+		if omp {
+			f.tags = append(f.tags, req.Tag)
+		}
+		untaggable := f.untaggable
 		f.mu.Unlock()
-		w.Header().Set("Content-Type", "application/connect+json")
-		frame := func(flag byte, v any) {
-			b, _ := json.Marshal(v)
-			hdr := make([]byte, 5)
-			hdr[0] = flag
-			binary.BigEndian.PutUint32(hdr[1:], uint32(len(b)))
-			w.Write(hdr)
-			w.Write(b)
-			w.(http.Flusher).Flush()
+		frame := connectFrames(w)
+		if req.Tag != "" && untaggable {
+			frame(2, map[string]any{"error": map[string]string{"code": "unimplemented", "message": "image cannot keep tagged commands"}})
+			return
 		}
 		frame(0, map[string]any{"event": map[string]any{"start": map[string]any{"pid": 7}}})
-		code := 0
-		if req.Process["cmd"] == "/opt/omp" {
-			if f.ompHook != nil {
-				env, _ := req.Process["envs"].(map[string]any)
-				f.ompHook(env)
-			}
-			for _, l := range f.ompLines {
-				// Split each line across two data events to exercise line joining.
-				half := len(l) / 2
-				frame(0, map[string]any{"event": map[string]any{"data": map[string]any{"stdout": []byte(l[:half])}}})
-				frame(0, map[string]any{"event": map[string]any{"data": map[string]any{"stdout": []byte(l[half:] + "\n")}}})
-			}
-			if f.ompHang {
-				<-r.Context().Done()
-				return
-			}
-			code = f.ompExit
+		if !omp {
+			frame(0, map[string]any{"event": map[string]any{"end": map[string]any{"exitCode": 0, "exited": true}}})
+			frame(2, map[string]any{})
+			return
 		}
-		frame(0, map[string]any{"event": map[string]any{"end": map[string]any{"exitCode": code, "exited": true}}})
-		frame(2, map[string]any{})
+		if f.ompHook != nil {
+			env, _ := req.Process["envs"].(map[string]any)
+			f.ompHook(env)
+		}
+		f.serveOmp(w, r, frame, 0, 0)
+	})
+	mux.HandleFunc("POST /process.Process/Connect", func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var req struct {
+			Process struct {
+				Tag string `json:"tag"`
+			} `json:"process"`
+			StdoutOffset int64 `json:"stdoutOffset"`
+			StderrOffset int64 `json:"stderrOffset"`
+		}
+		json.Unmarshal(raw[5:], &req)
+		f.mu.Lock()
+		f.connects = append(f.connects, [2]int64{req.StdoutOffset, req.StderrOffset})
+		fail := ""
+		if len(f.connectFails) > 0 {
+			fail, f.connectFails = f.connectFails[0], f.connectFails[1:]
+		}
+		known := len(f.tags) > 0 && f.tags[len(f.tags)-1] == req.Process.Tag
+		f.mu.Unlock()
+		switch fail {
+		case "":
+		case "503":
+			http.Error(w, "sandboxd is starting", http.StatusServiceUnavailable)
+			return
+		case "drop":
+			conn, _, _ := w.(http.Hijacker).Hijack()
+			conn.Close()
+			return
+		default:
+			connectFrames(w)(2, map[string]any{"error": map[string]string{"code": fail, "message": "refused"}})
+			return
+		}
+		frame := connectFrames(w)
+		if !known {
+			frame(2, map[string]any{"error": map[string]string{"code": "not_found", "message": "no command with this tag"}})
+			return
+		}
+		frame(0, map[string]any{"event": map[string]any{"start": map[string]any{"pid": 7, "tag": req.Process.Tag}}})
+		f.serveOmp(w, r, frame, req.StdoutOffset, req.StderrOffset)
 	})
 	return mux
+}
+
+// connectFrames writes Connect-JSON frames to w.
+func connectFrames(w http.ResponseWriter) func(flag byte, v any) {
+	w.Header().Set("Content-Type", "application/connect+json")
+	return func(flag byte, v any) {
+		b, _ := json.Marshal(v)
+		hdr := make([]byte, 5)
+		hdr[0] = flag
+		binary.BigEndian.PutUint32(hdr[1:], uint32(len(b)))
+		w.Write(hdr)
+		w.Write(b)
+		w.(http.Flusher).Flush()
+	}
+}
+
+// serveOmp streams omp's output after the given per-stream byte offsets,
+// then its end, unless this stream is cut or omp hangs.
+func (f *fakeSandboxd) serveOmp(w http.ResponseWriter, r *http.Request, frame func(byte, any), stdoutOff, stderrOff int64) {
+	type chunk struct {
+		stream string
+		data   string
+	}
+	var chunks []chunk
+	if f.ompStderr != "" {
+		chunks = append(chunks, chunk{"stderr", f.ompStderr})
+	}
+	for _, l := range f.ompLines {
+		// Split each line across two data events to exercise line joining.
+		half := len(l) / 2
+		chunks = append(chunks, chunk{"stdout", l[:half]}, chunk{"stdout", l[half:] + "\n"})
+	}
+	f.mu.Lock()
+	n := f.ompStreams
+	f.ompStreams++
+	var cut *fakeCut
+	if n < len(f.cuts) {
+		cut = &f.cuts[n]
+	}
+	f.mu.Unlock()
+	pos := map[string]int64{}
+	off := map[string]int64{"stdout": stdoutOff, "stderr": stderrOff}
+	for i, c := range chunks {
+		start := pos[c.stream]
+		pos[c.stream] += int64(len(c.data))
+		if pos[c.stream] > off[c.stream] {
+			data := c.data[max(off[c.stream]-start, 0):]
+			frame(0, map[string]any{"event": map[string]any{"data": map[string]any{c.stream: []byte(data)}}})
+		}
+		if cut != nil && i+1 == cut.after {
+			if cut.unavailable {
+				frame(2, map[string]any{"error": map[string]string{"code": "unavailable", "message": "sandboxd is shutting down; sandbox kept; re-attach with process.Process/Connect"}})
+			}
+			return
+		}
+	}
+	if pos["stdout"] < stdoutOff || pos["stderr"] < stderrOff {
+		frame(2, map[string]any{"error": map[string]string{"code": "out_of_range", "message": "an offset is past the output the process wrote"}})
+		return
+	}
+	if f.ompHang {
+		<-r.Context().Done()
+		return
+	}
+	frame(0, map[string]any{"event": map[string]any{"end": map[string]any{"exitCode": f.ompExit, "exited": true}}})
+	frame(2, map[string]any{})
 }
 
 func newFake(t *testing.T) (*fakeSandboxd, Sandboxd, string) {
@@ -611,5 +728,121 @@ func TestSandboxdDeferLimitOutlastsItsLongestVM90(t *testing.T) {
 	}
 	if got := (Sandboxd{}).DeferLimit(); got < time.Hour {
 		t.Errorf("default max_ttl: defer limit %s, want at least 1h", got)
+	}
+}
+
+// quickReattach shortens the re-attach pauses and window for one test.
+func quickReattach(t *testing.T, window time.Duration) {
+	t.Helper()
+	oldWindow, oldWait := reattachWindow, reattachWait
+	reattachWindow, reattachWait = window, time.Millisecond
+	t.Cleanup(func() { reattachWindow, reattachWait = oldWindow, oldWait })
+}
+
+// runOmp runs one attempt through the backend and collects its stdout lines.
+func runOmp(t *testing.T, be Sandboxd) (lines []string, stderr string, code int, err error) {
+	t.Helper()
+	var errOut strings.Builder
+	code, err = be.Run(context.Background(), Request{Stderr: &errOut, Pipeline: "p", RunID: 1}, func(l []byte) { lines = append(lines, string(l)) })
+	return lines, errOut.String(), code, err
+}
+
+// sandboxd restarting with its VMs kept cuts omp's stream without an end
+// event (#98). The runner re-attaches to the tagged omp from the bytes it
+// already has on each stream, through a dropped connection and a sandboxd
+// that is not back yet, so every line arrives once, in order, and the exit
+// code is omp's.
+func TestSandboxdReattachesACutOmpStream98(t *testing.T) {
+	quickReattach(t, time.Minute)
+	f, be, _ := newFake(t)
+	f.ompStderr = "warming up\n"
+	f.ompLines = []string{`{"n":1}`, `{"n":2}`, `{"n":3}`}
+	f.ompExit = 3
+	// Output chunks: stderr, then each line in two halves of 3 and 5 bytes.
+	f.cuts = []fakeCut{{after: 2}, {after: 5, unavailable: true}}
+	f.connectFails = []string{"drop", "503"}
+	lines, stderr, code, err := runOmp(t, be)
+	if err != nil || code != 3 {
+		t.Fatalf("exit %d, %v; want omp's exit 3", code, err)
+	}
+	if want := []string{`{"n":1}`, `{"n":2}`, `{"n":3}`}; !slices.Equal(lines, want) {
+		t.Errorf("lines %q, want %q", lines, want)
+	}
+	if n := strings.Count(stderr, "warming up"); n != 1 {
+		t.Errorf("omp's stderr arrived %d times, want once:\n%s", n, stderr)
+	}
+	if !strings.Contains(stderr, "re-attaching") {
+		t.Errorf("stderr does not say the stream was re-attached:\n%s", stderr)
+	}
+	if want := [][2]int64{{3, 11}, {3, 11}, {3, 11}, {16, 11}}; !slices.Equal(f.connects, want) {
+		t.Errorf("connect offsets %v, want %v", f.connects, want)
+	}
+	if len(f.tags) != 1 || !strings.HasPrefix(f.tags[0], "stagehand-") {
+		t.Errorf("omp started with tags %q, want one job tag", f.tags)
+	}
+	if f.liveCount() != 0 {
+		t.Error("VM left running")
+	}
+}
+
+// A sandboxd that stays away past the window fails the attempt as a cut
+// stream did before #98, and the VM is still destroyed.
+func TestSandboxdGivesUpReattachingAfterTheWindow98(t *testing.T) {
+	quickReattach(t, 50*time.Millisecond)
+	f, be, _ := newFake(t)
+	f.ompLines = []string{`{"n":1}`, `{"n":2}`}
+	f.cuts = []fakeCut{{after: 1}}
+	for range 1000 {
+		f.connectFails = append(f.connectFails, "503")
+	}
+	start := time.Now()
+	_, _, _, err := runOmp(t, be)
+	if err == nil || !strings.Contains(err.Error(), "gave up re-attaching") {
+		t.Fatalf("err %v, want a cut stream given up on", err)
+	}
+	if took := time.Since(start); took > 5*time.Second {
+		t.Errorf("gave up after %s, want about the 50ms window", took)
+	}
+	if f.liveCount() != 0 {
+		t.Error("VM left running")
+	}
+}
+
+// A Connect refused for good (the tag is gone, the offsets are no longer
+// kept, another stream took over) fails the attempt at once.
+func TestSandboxdReattachStopsOnADefiniteRefusal98(t *testing.T) {
+	for _, code := range []string{"not_found", "out_of_range", "aborted"} {
+		t.Run(code, func(t *testing.T) {
+			quickReattach(t, time.Minute)
+			f, be, _ := newFake(t)
+			f.ompLines = []string{`{"n":1}`, `{"n":2}`}
+			f.cuts = []fakeCut{{after: 1}}
+			f.connectFails = []string{code}
+			_, _, _, err := runOmp(t, be)
+			if err == nil || !strings.Contains(err.Error(), code) {
+				t.Fatalf("err %v, want %s", err, code)
+			}
+			if len(f.connects) != 1 {
+				t.Errorf("%d connects, want 1", len(f.connects))
+			}
+		})
+	}
+}
+
+// An image built before sandboxd v0.7.0 refuses a tagged start without
+// running anything; omp then runs untagged, as before #98.
+func TestSandboxdRunsOmpUntaggedOnAnOldImage98(t *testing.T) {
+	f, be, _ := newFake(t)
+	f.untaggable = true
+	f.ompLines = []string{`{"n":1}`}
+	lines, stderr, code, err := runOmp(t, be)
+	if err != nil || code != 0 || !slices.Equal(lines, []string{`{"n":1}`}) {
+		t.Fatalf("exit %d, %v, lines %q", code, err, lines)
+	}
+	if len(f.tags) != 2 || f.tags[0] == "" || f.tags[1] != "" {
+		t.Errorf("omp started with tags %q, want tagged then untagged", f.tags)
+	}
+	if !strings.Contains(stderr, "cannot re-attach") {
+		t.Errorf("stderr does not say the image cannot re-attach:\n%s", stderr)
 	}
 }

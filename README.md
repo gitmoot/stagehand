@@ -217,6 +217,14 @@ agent:
   other refusal (`launch-failed`, `state-unavailable`, another value, or a 503 without one) is an
   ordinary failure, and so is a 409 without the capacity header (such as an owner conflict, which
   retrying cannot fix).
+- **sandboxd restarting mid-stage:** omp runs as a tagged command (the sandbox job id). If its
+  output stream is cut without an end (sandboxd v0.7.0 and later restarting with its VMs kept),
+  stagehand re-attaches with `process.Process/Connect` from the bytes it already received on each
+  stream, so no output is lost or repeated, and the stage carries on in the same VM. It keeps trying
+  for 5 minutes after the cut (sandboxd keeps a finished command's output for 10), then fails the
+  attempt as before. A refused Connect (`not_found`, `out_of_range`, `aborted`) fails it at once. A
+  sandbox image built before sandboxd v0.7.0 refuses a tagged command; stagehand then runs omp
+  untagged, and a cut stream fails the attempt.
 - **Crash recovery:** the sandbox job id is recorded before the VM is requested. Cleanup finds
   VMs by that id in the instance's inventory, so even a VM whose create response was lost gets
   destroyed.
