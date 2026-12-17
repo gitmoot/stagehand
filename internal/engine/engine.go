@@ -31,8 +31,8 @@ const DefaultPoll = 5 * time.Second
 const DefaultUsageLimitWait = 2 * time.Minute
 
 // DefaultDeferLimit is how long a stage keeps trying again while its
-// execution backend refuses to start it (sandboxd draining) before it fails,
-// when the backend sets no limit of its own.
+// execution backend refuses to start it for now (sandboxd draining or full)
+// before it fails, when the backend sets no limit of its own.
 const DefaultDeferLimit = time.Hour
 
 // deferGap is how much later than its requested time a deferred stage may
@@ -68,7 +68,7 @@ type Engine struct {
 	// DeferLimit is how long a stage's attempts may keep being deferred
 	// (the backend started nothing) before the stage fails. Zero means
 	// DefaultDeferLimit. The sandboxd backend sets it from its VM lifetime
-	// (agentexec.Sandboxd.DeferLimit), which bounds a drain.
+	// (agentexec.Sandboxd.DeferLimit).
 	DeferLimit time.Duration
 
 	mu       sync.Mutex
@@ -82,6 +82,10 @@ type Engine struct {
 	// stopping is set once Loop is shutting down; advance then only folds
 	// results and never starts a stage.
 	stopping atomic.Bool
+	// nextDue is the earliest time a pending stage waits for (a usage limit
+	// or a deferred retry) seen by the latest advance pass; Loop wakes then
+	// rather than at its next poll (#94). Guarded by mu.
+	nextDue time.Time
 	// afterFinishAttempt, if set (tests only), runs after an attempt's
 	// result is recorded and before its in-flight entry is removed.
 	afterFinishAttempt func(run int64, stage string, attempt int)
@@ -588,9 +592,32 @@ func (e *Engine) Loop(ctx context.Context, opts LoopOptions) error {
 			e.stopAll(opts.Only)
 			return ctx.Err()
 		case <-e.wake:
-		case <-time.After(poll):
+		case <-time.After(e.sleepFor(poll)):
 		}
 	}
+}
+
+// noteDue records that a pending stage waits until t.
+func (e *Engine) noteDue(t time.Time) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.nextDue.IsZero() || t.Before(e.nextDue) {
+		e.nextDue = t
+	}
+}
+
+// sleepFor is how long Loop sleeps before its next pass: until the earliest
+// time a pending stage waits for, if that comes before poll, else poll. It
+// clears that time; the next pass records it again while the stage waits.
+func (e *Engine) sleepFor(poll time.Duration) time.Duration {
+	e.mu.Lock()
+	due := e.nextDue
+	e.nextDue = time.Time{}
+	e.mu.Unlock()
+	if due.IsZero() {
+		return poll
+	}
+	return max(min(due.Sub(e.now()), poll), 0)
 }
 
 // drain is what a standalone trigger --wait owns (LoopOptions.EventsThrough):

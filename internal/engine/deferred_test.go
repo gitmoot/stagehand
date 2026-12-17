@@ -121,3 +121,23 @@ func TestDeferralStreakRestartsAfterTheRunnerWasDown91(t *testing.T) {
 		t.Fatalf("run %s at %q (%s), want succeeded", d.State, d.HaltStage, d.HaltReason)
 	}
 }
+
+// The loop wakes when a waiting stage is due, not at its next poll (#94).
+// Otherwise a poll longer than deferGap starts every retry late enough to
+// break the deferral streak, and a stage sandboxd keeps refusing would
+// retry forever instead of reaching DeferLimit.
+func TestDeferredRetryWakesTheLoopWhenDue94(t *testing.T) {
+	h := newLimitHarness(t, map[string][]string{"r": {"defer-soon", "defer-soon", "ok"}})
+	h.eng.Now = time.Now
+	h.eng.Poll = time.Hour
+	h.add("name: p\nstages:\n"+agentStage("r", ""), false)
+	id := h.start("p")
+	start := time.Now()
+	d := h.runToEnd(id)
+	if d.State != store.RunSucceeded {
+		t.Fatalf("run %s at %q (%s), want succeeded", d.State, d.HaltStage, d.HaltReason)
+	}
+	if took := time.Since(start); took > 5*time.Second {
+		t.Errorf("two 50ms deferrals took %s with a 1h poll", took)
+	}
+}

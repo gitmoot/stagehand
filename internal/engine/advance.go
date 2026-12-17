@@ -180,9 +180,10 @@ func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, 
 			continue
 		}
 		if st.LimitedUntil != nil && e.now().Before(*st.LimitedUntil) {
-			// Waiting out a short usage limit: take no slot, and keep the
-			// run open until the limit ends.
+			// Waiting out a short usage limit or a deferred retry: take no
+			// slot, keep the run open, and wake the loop when it ends.
 			waiting = true
+			e.noteDue(*st.LimitedUntil)
 			continue
 		}
 		if !start {
