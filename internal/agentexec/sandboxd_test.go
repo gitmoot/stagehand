@@ -60,9 +60,12 @@ type fakeSandboxd struct {
 	// connectFails answers the next Connects in turn: "503" (sandboxd still
 	// down), "drop" (connection closed, no answer), or a Connect error code.
 	connectFails []string
-	tags         []string   // the tag of each omp Start ("" if untagged)
-	connects     [][2]int64 // stdout and stderr offsets of each Connect
-	ompStreams   int        // omp streams served (Start and Connect)
+	// attachedFor, if set, keeps each Connect stream open this long before
+	// it serves output, so a later cut comes well after the first one.
+	attachedFor time.Duration
+	tags        []string   // the tag of each omp Start ("" if untagged)
+	connects    [][2]int64 // stdout and stderr offsets of each Connect
+	ompStreams  int        // omp streams served (Start and Connect)
 }
 
 type fakeCut struct {
@@ -218,6 +221,7 @@ func (f *fakeSandboxd) handler() http.Handler {
 			return
 		}
 		frame(0, map[string]any{"event": map[string]any{"start": map[string]any{"pid": 7, "tag": req.Process.Tag}}})
+		time.Sleep(f.attachedFor)
 		f.serveOmp(w, r, frame, req.StdoutOffset, req.StderrOffset)
 	})
 	return mux
@@ -782,6 +786,27 @@ func TestSandboxdReattachesACutOmpStream98(t *testing.T) {
 	}
 	if f.liveCount() != 0 {
 		t.Error("VM left running")
+	}
+}
+
+// Every cut gets its own window (#100): a second restart long after the
+// first, once the runner had re-attached, is re-attached too rather than
+// given up on because the first cut's window has passed.
+func TestSandboxdReattachesEachCutWithItsOwnWindow100(t *testing.T) {
+	quickReattach(t, 300*time.Millisecond)
+	f, be, _ := newFake(t)
+	f.ompLines = []string{`{"n":1}`, `{"n":2}`, `{"n":3}`}
+	f.cuts = []fakeCut{{after: 2}, {after: 4, unavailable: true}}
+	f.attachedFor = 600 * time.Millisecond
+	lines, _, code, err := runOmp(t, be)
+	if err != nil || code != 0 {
+		t.Fatalf("exit %d, %v; want the second cut re-attached too", code, err)
+	}
+	if want := []string{`{"n":1}`, `{"n":2}`, `{"n":3}`}; !slices.Equal(lines, want) {
+		t.Errorf("lines %q, want %q", lines, want)
+	}
+	if len(f.connects) != 2 {
+		t.Errorf("%d connects, want 2", len(f.connects))
 	}
 }
 
