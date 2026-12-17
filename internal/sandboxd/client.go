@@ -243,7 +243,7 @@ func (c *Client) Exec(ctx context.Context, sb Sandbox, p Process, stdout, stderr
 type Attach struct {
 	// Tag names the command in the VM: 1-64 characters of [a-z0-9-].
 	Tag string
-	// Window is how long to keep re-attaching after a cut stream. sandboxd
+	// Window is how long to keep re-attaching after each cut stream. sandboxd
 	// keeps a finished command's output for 10 minutes after its end event
 	// was written, so Window must stay below that.
 	Window time.Duration
@@ -261,7 +261,9 @@ const maxAttachWait = 10 * time.Second
 // under a.Tag, and when its stream is cut without the command's end event
 // (sandboxd restarting), it re-attaches with process.Process/Connect from
 // the bytes already received on each stream, so output is neither lost nor
-// repeated. It gives up a.Window after the first cut. An image that cannot
+// repeated. Each cut gets a.Window to re-attach in: a stream that sandboxd
+// attached (its start event arrived) starts the count again, so a stage
+// survives any number of restarts. An image that cannot
 // keep tagged commands (built before sandboxd v0.7.0) runs it untagged, as
 // Exec does.
 func (c *Client) ExecAttached(ctx context.Context, sb Sandbox, p Process, a Attach, stdout, stderr io.Writer) (int, error) {
@@ -273,14 +275,23 @@ func (c *Client) ExecAttached(ctx context.Context, sb Sandbox, p Process, a Atta
 		}
 		return c.start(ctx, sb, p, "", &got, stdout, stderr)
 	}
-	wait := a.Wait
-	if wait <= 0 {
-		wait = time.Second
+	first := a.Wait
+	if first <= 0 {
+		first = time.Second
 	}
-	var deadline time.Time
+	var (
+		deadline time.Time
+		wait     = first
+		attached int
+	)
 	for {
 		if cut := (*CutError)(nil); !errors.As(err, &cut) || ctx.Err() != nil {
 			return code, err
+		}
+		if got.attached != attached {
+			// This stream reached the command before it was cut: a new cut,
+			// with its own window and pauses (#100).
+			attached, deadline, wait = got.attached, time.Time{}, first
 		}
 		if deadline.IsZero() {
 			deadline = time.Now().Add(a.Window)
@@ -303,8 +314,12 @@ func (c *Client) ExecAttached(ctx context.Context, sb Sandbox, p Process, a Atta
 }
 
 // received counts the output bytes delivered so far on each stream, over
-// every stream of one command.
-type received struct{ stdout, stderr int64 }
+// every stream of one command, and the streams that reached the command
+// (a start event arrived).
+type received struct {
+	stdout, stderr int64
+	attached       int
+}
 
 // CutError is a stream that ended without the command's end event: the
 // command may still run (sandboxd went away), and a tagged one can be
@@ -450,6 +465,8 @@ func readStream(r io.Reader, got *received, stdout, stderr io.Writer) (int, erro
 			return 0, fmt.Errorf("sandboxd exec: decode event: %w", err)
 		}
 		switch e := ev.Event; {
+		case e.Start != nil:
+			got.attached++
 		case e.Data != nil:
 			if len(e.Data.Stdout) > 0 {
 				if _, err := stdout.Write(e.Data.Stdout); err != nil {
