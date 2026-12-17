@@ -224,6 +224,7 @@ func open(ctx context.Context, home, configPath string, stderr io.Writer) (*app,
 	log := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	executors := map[spec.Kind]stage.Executor{spec.KindShell: shellexec.Executor{}}
 	var gateway *modelgw.Gateway
+	var deferLimit time.Duration // zero: engine.DefaultDeferLimit
 	switch cfg.Agent.Executor {
 	case config.ExecutorLocal:
 		executors[spec.KindAgent] = agentexec.Executor{Backend: agentexec.Local{
@@ -244,7 +245,7 @@ func open(ctx context.Context, home, configPath string, stderr io.Writer) (*app,
 			return nil, err
 		}
 		gateway = gw
-		executors[spec.KindAgent] = agentexec.Executor{Backend: agentexec.Sandboxd{
+		backend := agentexec.Sandboxd{
 			Client:          &sandboxd.Client{BaseURL: strings.TrimRight(sc.URL, "/"), APIKey: key},
 			Template:        sc.Template,
 			GuestOmp:        sc.GuestOmpPath(),
@@ -253,10 +254,13 @@ func open(ctx context.Context, home, configPath string, stderr io.Writer) (*app,
 			GuestGatewayURL: cfg.Agent.ModelGateway.GuestURL,
 			MaxParallel:     sc.MaxParallel,
 			Log:             log,
-		}}
+		}
+		executors[spec.KindAgent] = agentexec.Executor{Backend: backend}
+		deferLimit = backend.DeferLimit()
 	}
 	eng := engine.New(st, home, executors, baseEnv(), log)
 	eng.UsageLimitWait = time.Duration(cfg.Agent.UsageLimitWait)
+	eng.DeferLimit = deferLimit
 	return &app{cfg: cfg, home: home, store: st, engine: eng, gw: gateway, stderr: stderr, log: log}, nil
 }
 

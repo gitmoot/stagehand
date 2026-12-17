@@ -584,3 +584,19 @@ func TestSandboxdConcurrentAttemptsShareTheGateway(t *testing.T) {
 		t.Error("gateway still listening after both attempts ended")
 	}
 }
+
+// A drain ends once the instance's live VMs end, and Run never asks for a
+// VM longer than MaxTTL (plus the 2m it adds to a stage's time limit, capped
+// by MaxTTL): the defer limit must outlast that, or a stage deferred behind
+// a long VM fails although the drain was legitimate (#90).
+func TestSandboxdDeferLimitOutlastsItsLongestVM90(t *testing.T) {
+	for _, ttl := range []time.Duration{10 * time.Minute, time.Hour, 3 * time.Hour} {
+		be := Sandboxd{MaxTTL: ttl}
+		if got := be.DeferLimit(); got < ttl+createWindow+settleMargin {
+			t.Errorf("max_ttl %s: defer limit %s does not outlast a VM, its create window and settle margin", ttl, got)
+		}
+	}
+	if got := (Sandboxd{}).DeferLimit(); got < time.Hour {
+		t.Errorf("default max_ttl: defer limit %s, want at least 1h", got)
+	}
+}
