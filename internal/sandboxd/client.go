@@ -94,25 +94,28 @@ func (c *Client) List(ctx context.Context) ([]Sandbox, error) {
 }
 
 // HTTPError is a definite HTTP answer from sandboxd. For create, a 4xx or a
-// draining refusal (Draining) means no VM was allocated; anything else (any
-// other 5xx, a transport error, a cut response) leaves the outcome unknown.
+// retryable refusal (StartedNothing) means no VM was allocated; anything else
+// (any other 5xx, a transport error, a cut response) leaves the outcome
+// unknown.
 type HTTPError struct {
 	Op     string
 	Status int
 	Body   string
 	// Refusal is the X-Sandboxd-Refusal header: why sandboxd refused, such
-	// as "draining".
+	// as "draining" or "memory-floor".
 	Refusal string
 	// RetryAfter is the Retry-After header in seconds, or 0 when absent or
 	// not a whole number of seconds.
 	RetryAfter time.Duration
 }
 
-// Draining reports a create refused because the instance is draining before
-// a restart: sandboxd started nothing, and a create after RetryAfter may
-// succeed (gitmoot/sandboxd#98).
-func (e *HTTPError) Draining() bool {
-	return e.Status == http.StatusServiceUnavailable && e.Refusal == "draining"
+// StartedNothing reports a create refused for now with nothing started, so a
+// create later may succeed: the instance is draining before a restart
+// (gitmoot/sandboxd#98), or its host is below its memory floor (checked
+// before any VM exists). A state-unavailable refusal is not one: the
+// ledger itself failed.
+func (e *HTTPError) StartedNothing() bool {
+	return e.Status == http.StatusServiceUnavailable && (e.Refusal == "draining" || e.Refusal == "memory-floor")
 }
 
 func (e *HTTPError) Error() string {
