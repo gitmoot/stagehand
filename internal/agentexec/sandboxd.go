@@ -36,17 +36,14 @@ const (
 	refusedRetryMax     = 5 * time.Minute
 )
 
-// A cut omp stream (sandboxd restarting with its VMs kept) is re-attached for
-// up to reattachWindow, pausing reattachWait at first. The window covers a
-// restart and stays below the 10 minutes sandboxd keeps a finished command's
-// output after its end event was written. Variables for tests.
-var (
-	reattachWindow = 5 * time.Minute
-	reattachWait   = time.Second
-)
+// defaultMaxTTL is the VM lifetime when MaxTTL is unset.
+const defaultMaxTTL = time.Hour
 
-// drainSlack is what DeferLimit allows beyond the instance's VM lifetime.
-const drainSlack = createWindow + settleMargin + 5*time.Minute
+// restartAllowance is how long a sandboxd instance may take to restart.
+const restartAllowance = 5 * time.Minute
+
+// refusalSlack is what DeferLimit allows beyond the instance's VM lifetime.
+const refusalSlack = createWindow + settleMargin + restartAllowance
 
 // refusedWait is how long to wait after a refusal that started nothing.
 func refusedWait(retryAfter time.Duration) time.Duration {
@@ -119,7 +116,18 @@ type Sandboxd struct {
 	// MaxParallel is how many agent stages may run at once; it must not
 	// exceed the instance's -max-vms. Below 1 means 1.
 	MaxParallel int
-	Log         *slog.Logger
+	// ReattachWindow and ReattachWait time re-attaching a cut omp stream
+	// (sandboxd.Attach's Window and Wait); zero means sandboxd's defaults.
+	ReattachWindow, ReattachWait time.Duration
+	Log                          *slog.Logger
+}
+
+// maxTTL is the instance's VM lifetime.
+func (s Sandboxd) maxTTL() time.Duration {
+	if s.MaxTTL <= 0 {
+		return defaultMaxTTL
+	}
+	return s.MaxTTL
 }
 
 // Run creates a VM, runs omp in it, and destroys it.
@@ -138,10 +146,7 @@ func (s Sandboxd) Run(ctx context.Context, req Request, onLine func([]byte)) (in
 	}
 	defer gw.Close()
 
-	ttl := s.MaxTTL
-	if ttl <= 0 {
-		ttl = time.Hour
-	}
+	ttl := s.maxTTL()
 	if deadline, ok := ctx.Deadline(); ok {
 		if left := time.Until(deadline) + 2*time.Minute; left < ttl {
 			ttl = left
@@ -256,7 +261,7 @@ func (s Sandboxd) Run(ctx context.Context, req Request, onLine func([]byte)) (in
 		Args: req.Args,
 		Dir:  guestWork,
 		Env:  env,
-	}, sandboxd.Attach{Tag: jobID, Window: reattachWindow, Wait: reattachWait, Note: note}, lines, req.Stderr)
+	}, sandboxd.Attach{Tag: jobID, Window: s.ReattachWindow, Wait: s.ReattachWait, Note: note}, lines, req.Stderr)
 	lines.flush()
 	if s.Log != nil {
 		s.Log.Info("sandbox run finished", "sandbox", sb.ID, "exit", code, "model_requests", gw.Requests(), "err", err)
@@ -268,17 +273,15 @@ func (s Sandboxd) Run(ctx context.Context, req Request, onLine func([]byte)) (in
 }
 
 // DeferLimit is how long a stage may keep being refused with nothing started
-// before it fails (#90). sandboxd drains until its live VMs end, and no VM of
-// the instance outlives MaxTTL, so a drain ends within MaxTTL plus the time
-// to restart; drainSlack covers that, the create window and the cleanup
-// sweep's settle margin.
-func (s Sandboxd) DeferLimit() time.Duration {
-	ttl := s.MaxTTL
-	if ttl <= 0 {
-		ttl = time.Hour
-	}
-	return ttl + drainSlack
-}
+// before it fails and parks its run (#90, #96). Every refusal stagehand
+// defers ends on its own within one VM lifetime on a healthy instance: a
+// drain waits for the live VMs, and a full instance frees a slot as its VMs
+// end (stagehand's own instances are dedicated, with max_parallel no higher
+// than -max-vms), none of them outliving MaxTTL. refusalSlack adds the time
+// to restart, the create window and the cleanup sweep's settle margin. A
+// refusal that outlasts that (a worker that stays offline, memory that never
+// frees, a stuck drain) needs an operator, which a parked run asks for.
+func (s Sandboxd) DeferLimit() time.Duration { return s.maxTTL() + refusalSlack }
 
 // MaxConcurrent is the configured parallelism: the shared run gateway admits
 // any number of attempts, so the instance's VM limit is what bounds it.

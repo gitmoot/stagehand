@@ -735,12 +735,9 @@ func TestSandboxdDeferLimitOutlastsItsLongestVM90(t *testing.T) {
 	}
 }
 
-// quickReattach shortens the re-attach pauses and window for one test.
-func quickReattach(t *testing.T, window time.Duration) {
-	t.Helper()
-	oldWindow, oldWait := reattachWindow, reattachWait
-	reattachWindow, reattachWait = window, time.Millisecond
-	t.Cleanup(func() { reattachWindow, reattachWait = oldWindow, oldWait })
+// quickReattach shortens the backend's re-attach pauses and window.
+func quickReattach(be *Sandboxd, window time.Duration) {
+	be.ReattachWindow, be.ReattachWait = window, time.Millisecond
 }
 
 // runOmp runs one attempt through the backend and collects its stdout lines.
@@ -757,8 +754,8 @@ func runOmp(t *testing.T, be Sandboxd) (lines []string, stderr string, code int,
 // that is not back yet, so every line arrives once, in order, and the exit
 // code is omp's.
 func TestSandboxdReattachesACutOmpStream98(t *testing.T) {
-	quickReattach(t, time.Minute)
 	f, be, _ := newFake(t)
+	quickReattach(&be, time.Minute)
 	f.ompStderr = "warming up\n"
 	f.ompLines = []string{`{"n":1}`, `{"n":2}`, `{"n":3}`}
 	f.ompExit = 3
@@ -793,8 +790,8 @@ func TestSandboxdReattachesACutOmpStream98(t *testing.T) {
 // first, once the runner had re-attached, is re-attached too rather than
 // given up on because the first cut's window has passed.
 func TestSandboxdReattachesEachCutWithItsOwnWindow100(t *testing.T) {
-	quickReattach(t, 300*time.Millisecond)
 	f, be, _ := newFake(t)
+	quickReattach(&be, 300*time.Millisecond)
 	f.ompLines = []string{`{"n":1}`, `{"n":2}`, `{"n":3}`}
 	f.cuts = []fakeCut{{after: 2}, {after: 4, unavailable: true}}
 	f.attachedFor = 600 * time.Millisecond
@@ -813,8 +810,8 @@ func TestSandboxdReattachesEachCutWithItsOwnWindow100(t *testing.T) {
 // A sandboxd that stays away past the window fails the attempt as a cut
 // stream did before #98, and the VM is still destroyed.
 func TestSandboxdGivesUpReattachingAfterTheWindow98(t *testing.T) {
-	quickReattach(t, 50*time.Millisecond)
 	f, be, _ := newFake(t)
+	quickReattach(&be, 50*time.Millisecond)
 	f.ompLines = []string{`{"n":1}`, `{"n":2}`}
 	f.cuts = []fakeCut{{after: 1}}
 	for range 1000 {
@@ -838,8 +835,8 @@ func TestSandboxdGivesUpReattachingAfterTheWindow98(t *testing.T) {
 func TestSandboxdReattachStopsOnADefiniteRefusal98(t *testing.T) {
 	for _, code := range []string{"not_found", "out_of_range", "aborted"} {
 		t.Run(code, func(t *testing.T) {
-			quickReattach(t, time.Minute)
 			f, be, _ := newFake(t)
+			quickReattach(&be, time.Minute)
 			f.ompLines = []string{`{"n":1}`, `{"n":2}`}
 			f.cuts = []fakeCut{{after: 1}}
 			f.connectFails = []string{code}

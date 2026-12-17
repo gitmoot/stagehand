@@ -16,8 +16,10 @@ import (
 // scriptedStreams answers each process request (Start or Connect, in arrival
 // order) with the next step: "503", or a stream that starts the command,
 // sends data on stdout, and then ends: "cut:" (EOF, no end event),
-// "unavailable:" (a clean sandboxd shutdown) or "end:" (exit 0). It records
-// when each request arrived and when its answer ended.
+// "unavailable:" (a clean sandboxd shutdown), "unimplemented:" (a refusal
+// after the start) or "end:" (exit 0). A request past the script gets
+// not_found, which ends ExecAttached at once. It records when each request
+// arrived and when its handler returned.
 type scriptedStreams struct {
 	mu       sync.Mutex
 	steps    []string
@@ -29,8 +31,10 @@ func (s *scriptedStreams) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	io.Copy(io.Discard, r.Body)
 	s.mu.Lock()
 	s.arrived = append(s.arrived, time.Now())
-	step := s.steps[0]
-	s.steps = s.steps[1:]
+	step := "not_found:"
+	if len(s.steps) > 0 {
+		step, s.steps = s.steps[0], s.steps[1:]
+	}
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
@@ -52,11 +56,15 @@ func (s *scriptedStreams) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Write(b)
 		w.(http.Flusher).Flush()
 	}
+	if kind == "not_found" {
+		frame(2, map[string]any{"error": map[string]string{"code": "not_found", "message": "script exhausted"}})
+		return
+	}
 	frame(0, map[string]any{"event": map[string]any{"start": map[string]any{"pid": 7, "tag": "t"}}})
 	frame(0, map[string]any{"event": map[string]any{"data": map[string]any{"stdout": []byte(data)}}})
 	switch kind {
-	case "unavailable":
-		frame(2, map[string]any{"error": map[string]string{"code": "unavailable", "message": "sandboxd is shutting down"}})
+	case "unavailable", "unimplemented":
+		frame(2, map[string]any{"error": map[string]string{"code": kind, "message": "refused"}})
 	case "end":
 		frame(0, map[string]any{"event": map[string]any{"end": map[string]any{"exitCode": 0, "exited": true}}})
 		frame(2, map[string]any{})
@@ -95,9 +103,10 @@ func TestExecAttachedPausesStartAgainAfterEachAttachedCut102(t *testing.T) {
 	if g := s.gap(3); g < 300*time.Millisecond {
 		t.Errorf("third pause after the first cut %s, want it grown to about 400ms", g)
 	}
-	// The last cut's pauses had grown to 800ms; 600ms leaves room for a
-	// loaded CI host.
-	if g := s.gap(4); g < 40*time.Millisecond || g > 600*time.Millisecond {
+	// The client may see the unavailable frame a little before the handler
+	// returns, so the gap can read short of the 50ms pause; the last cut's
+	// pauses had grown to 800ms, and 600ms leaves room for a loaded CI host.
+	if g := s.gap(4); g < 25*time.Millisecond || g > 600*time.Millisecond {
 		t.Errorf("first pause after the second cut %s, want about the 50ms first pause", g)
 	}
 }
@@ -111,5 +120,18 @@ func TestExecAttachedPausesBeforeTheFirstConnect102(t *testing.T) {
 	}
 	if g := s.gap(0); g < 40*time.Millisecond {
 		t.Errorf("pause before the first Connect %s, want about 50ms", g)
+	}
+}
+
+// Only a tagged start refused before the command started falls back to an
+// untagged one (#104): an unimplemented end after a start event is an error,
+// and the command is not run a second time.
+func TestExecAttachedDoesNotRerunAStartedCommand104(t *testing.T) {
+	s, out, err := runScript(t, "unimplemented:a\n", "end:b\n")
+	if err == nil || !strings.Contains(err.Error(), "unimplemented") {
+		t.Fatalf("err %v, want the unimplemented refusal", err)
+	}
+	if len(s.arrived) != 1 || out != "a\n" {
+		t.Errorf("%d requests, out %q; want the one start only", len(s.arrived), out)
 	}
 }

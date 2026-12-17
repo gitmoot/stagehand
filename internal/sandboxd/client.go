@@ -243,9 +243,8 @@ func (c *Client) Exec(ctx context.Context, sb Sandbox, p Process, stdout, stderr
 type Attach struct {
 	// Tag names the command in the VM: 1-64 characters of [a-z0-9-].
 	Tag string
-	// Window is how long to keep re-attaching after each cut stream. sandboxd
-	// keeps a finished command's output for 10 minutes after its end event
-	// was written, so Window must stay below that.
+	// Window is how long to keep re-attaching after each cut stream. Zero,
+	// or Retention or more, means DefaultAttachWindow.
 	Window time.Duration
 	// Wait is the first pause before re-attaching; it doubles up to
 	// maxAttachWait. Zero means one second.
@@ -256,6 +255,16 @@ type Attach struct {
 }
 
 const maxAttachWait = 10 * time.Second
+
+// Retention is how long sandboxd keeps a tagged command's output and exit
+// code after its end event was written to a stream that may then have been
+// cut (v0.7.0, docs/compatibility.md "Re-attaching a strict process").
+const Retention = 10 * time.Minute
+
+// DefaultAttachWindow is how long ExecAttached keeps re-attaching after a
+// cut: long enough for sandboxd to restart, and short enough that a
+// command that ended as its stream was cut is still kept.
+const DefaultAttachWindow = Retention / 2
 
 // ExecAttached is Exec for a command that survives its stream: it runs
 // under a.Tag, and when its stream is cut without the command's end event
@@ -280,6 +289,10 @@ func (c *Client) ExecAttached(ctx context.Context, sb Sandbox, p Process, a Atta
 	if first <= 0 {
 		first = time.Second
 	}
+	window := a.Window
+	if window <= 0 || window >= Retention {
+		window = DefaultAttachWindow
+	}
 	var (
 		deadline time.Time
 		wait     = first
@@ -294,9 +307,9 @@ func (c *Client) ExecAttached(ctx context.Context, sb Sandbox, p Process, a Atta
 			got.started, deadline, wait = false, time.Time{}, first
 		}
 		if deadline.IsZero() {
-			deadline = time.Now().Add(a.Window)
+			deadline = time.Now().Add(window)
 		} else if !time.Now().Before(deadline) {
-			return 0, fmt.Errorf("%w; gave up re-attaching after %s", err, a.Window)
+			return 0, fmt.Errorf("%w; gave up re-attaching after %s", err, window)
 		}
 		if a.Note != nil {
 			a.Note(fmt.Sprintf("%v; re-attaching from stdout byte %d, stderr byte %d", err, got.stdout, got.stderr))

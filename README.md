@@ -188,30 +188,31 @@ agent:
 - **Which models work:** the VM's omp gets only `ANTHROPIC_BASE_URL` and `ANTHROPIC_API_KEY`
   (the token for that attempt), so `anthropic/*` models work through this path.
 - **How many at once:** up to `max_parallel` agent stages run at the same time (default 1),
-  across all pipelines of the runner. Set it no higher than the instance's `-max-vms`; sandboxd
-  refuses a VM beyond that, and the stage fails. Agent stages that become ready while every slot
-  is taken wait as `pending` and start when one frees; their time limit starts only then.
+  across all pipelines of the runner. Set it no higher than the instance's `-max-vms`: sandboxd
+  refuses a VM beyond that as full, and the stage waits as a `deferred` attempt (see below; before
+  sandboxd v0.6.3 it fails). Agent stages that become ready while every slot is taken wait as
+  `pending` and start when one frees; their time limit starts only then.
   This limit is shared with `max_running`: three runs of a pipeline with `max_running: 3` run
   their agent stages three at a time only if `max_parallel` is at least 3, which in turn needs the
   sandboxd instance started with `-max-vms 3` or more (and a model gateway behind it that can take
-  three sessions). With a lower `max_parallel`, the extra stages wait here for a slot; with a
-  `max_parallel` above `-max-vms`, sandboxd refuses the extra VMs as full and those stages wait as
-  `deferred` attempts (see below), up to the deferral limit, instead of queueing here.
+  three sessions). With a lower `max_parallel`, the extra stages wait here for a slot.
 - **One gateway, many attempts:** an instance has a single host port, and every VM of it reaches
   that port. The runner listens there while any agent stage runs, and gives each attempt its own
   random token. A call is forwarded only while its attempt runs, so one attempt cannot use
   another's model access, and a finished attempt's token stops working at once.
 - **sandboxd refusing for now:** before a restart, sandboxd (v0.6.2 and later) drains: it refuses
   new VMs with HTTP 503 and `X-Sandboxd-Refusal: draining`, starting nothing, until its running
-  VMs end. Three more refusals also start nothing: a 503 with `X-Sandboxd-Refusal: memory-floor`
-  (the host is below its memory floor) or `worker-unavailable` (no compatible worker is online),
-  and a 409 with `X-Sandboxd-Refusal: capacity` (every compatible worker is full, v0.6.3 and
-  later). stagehand records such an attempt as `deferred`, not `failed`. The stage stays pending, takes no
+  VMs end. A host below its memory floor refuses the same way (`X-Sandboxd-Refusal:
+  memory-floor`), and from v0.6.3 so do two more: a 503 with `worker-unavailable` (no compatible
+  worker is online) and a 409 with `capacity` (every compatible worker is full). stagehand records
+  such an attempt as `deferred`, not `failed`. The stage stays pending, takes no
   slot meanwhile, and tries again after sandboxd's `Retry-After` (30 s without one, kept between 5 s
   and 5 min). Deferred attempts never use the stage's `retry`, and the attempt's time limit starts
-  again with each try. A drain lasts at most until the instance's longest VM ends, so if sandboxd
-  keeps refusing for longer than `max_ttl` plus 15 minutes (1 h 15 min by default), the stage fails
-  and parks the run, even with `on_fail: continue`, since the runner is at fault and not the stage.
+  again with each try. On a healthy instance each of these ends within one VM lifetime (a drain
+  waits for the running VMs, and a full instance frees a slot as they end, none outliving
+  `max_ttl`). So if sandboxd keeps refusing for longer than `max_ttl` plus 15 minutes, something
+  needs an operator: the stage fails and parks the run, even with `on_fail: continue`, since the
+  runner is at fault and not the stage.
   Only time spent trying counts: a retry that starts more than 5 minutes after its requested time
   (the runner was down, or no slot was free) starts the count again, and so does a resume. Any
   other refusal (`launch-failed`, `state-unavailable`, another value, or a 503 without one) is an
@@ -221,8 +222,8 @@ agent:
   output stream is cut without an end (sandboxd v0.7.0 and later restarting with its VMs kept),
   stagehand re-attaches with `process.Process/Connect` from the bytes it already received on each
   stream, so no output is lost or repeated, and the stage carries on in the same VM. It keeps trying
-  for 5 minutes after each cut (sandboxd keeps a finished command's output for 10), then fails the
-  attempt as before; a stage survives any number of restarts. A refused Connect (`not_found`,
+  for 5 minutes after each cut (half of the 10 minutes sandboxd keeps a finished command's output),
+  then fails the attempt as before; a stage survives any number of restarts. A refused Connect (`not_found`,
   `out_of_range`, `aborted`) fails it at once. A sandbox image built before sandboxd v0.7.0 refuses
   a tagged command; stagehand then runs omp untagged, and a cut stream fails the attempt.
 - **Crash recovery:** the sandbox job id is recorded before the VM is requested. Cleanup finds
