@@ -269,7 +269,8 @@ const maxAttachWait = 10 * time.Second
 func (c *Client) ExecAttached(ctx context.Context, sb Sandbox, p Process, a Attach, stdout, stderr io.Writer) (int, error) {
 	var got received
 	code, err := c.start(ctx, sb, p, a.Tag, &got, stdout, stderr)
-	if se := (*StreamError)(nil); errors.As(err, &se) && se.Code == "unimplemented" && got == (received{}) {
+	if se := (*StreamError)(nil); errors.As(err, &se) && se.Code == "unimplemented" && !got.started {
+		// Refused before the command started: nothing ran, so run it untagged.
 		if a.Note != nil {
 			a.Note("the sandbox image cannot re-attach a command (built before sandboxd v0.7.0); running it untagged")
 		}
@@ -282,16 +283,15 @@ func (c *Client) ExecAttached(ctx context.Context, sb Sandbox, p Process, a Atta
 	var (
 		deadline time.Time
 		wait     = first
-		attached int
 	)
 	for {
 		if cut := (*CutError)(nil); !errors.As(err, &cut) || ctx.Err() != nil {
 			return code, err
 		}
-		if got.attached != attached {
+		if got.started {
 			// This stream reached the command before it was cut: a new cut,
 			// with its own window and pauses (#100).
-			attached, deadline, wait = got.attached, time.Time{}, first
+			got.started, deadline, wait = false, time.Time{}, first
 		}
 		if deadline.IsZero() {
 			deadline = time.Now().Add(a.Window)
@@ -314,11 +314,11 @@ func (c *Client) ExecAttached(ctx context.Context, sb Sandbox, p Process, a Atta
 }
 
 // received counts the output bytes delivered so far on each stream, over
-// every stream of one command, and the streams that reached the command
-// (a start event arrived).
+// every stream of one command. started is set when a stream reaches the
+// command (its start event arrived); ExecAttached clears it.
 type received struct {
 	stdout, stderr int64
-	attached       int
+	started        bool
 }
 
 // CutError is a stream that ended without the command's end event: the
@@ -466,7 +466,7 @@ func readStream(r io.Reader, got *received, stdout, stderr io.Writer) (int, erro
 		}
 		switch e := ev.Event; {
 		case e.Start != nil:
-			got.attached++
+			got.started = true
 		case e.Data != nil:
 			if len(e.Data.Stdout) > 0 {
 				if _, err := stdout.Write(e.Data.Stdout); err != nil {
