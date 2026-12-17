@@ -393,30 +393,40 @@ func TestSandboxdAmbiguousCreateIsCleanedUp(t *testing.T) {
 	}
 }
 
-// A draining sandboxd (gitmoot/sandboxd#98), or one below its memory floor,
-// started nothing: the attempt is deferred for sandboxd's Retry-After (kept
-// within bounds, 30s without one), not failed, and its record is released at
-// once because the outcome is definite. Any other 503 stays an ordinary
-// failure with the outcome unknown.
-func TestSandboxdDrainingCreateDefersTheAttempt(t *testing.T) {
+// A create sandboxd refused with nothing started (draining before a restart,
+// gitmoot/sandboxd#98; below its memory floor; no worker online; every worker
+// full) is deferred for sandboxd's Retry-After (kept within bounds, 30s
+// without one), not failed, and its record is released at once because the
+// outcome is definite. Any other 503 stays an ordinary failure with the
+// outcome unknown, and any other 409 (an owner-fence conflict) a definite
+// failure.
+func TestSandboxdRefusedCreateDefersTheAttempt(t *testing.T) {
+	const unavailable, conflict = http.StatusServiceUnavailable, http.StatusConflict
 	for _, tc := range []struct {
 		name    string
+		status  int
 		headers map[string]string
 		want    stage.Outcome
 		after   time.Duration
 	}{
-		{"retry-after", map[string]string{"X-Sandboxd-Refusal": "draining", "Retry-After": "30"}, stage.Deferred, 30 * time.Second},
-		{"no retry-after", map[string]string{"X-Sandboxd-Refusal": "draining"}, stage.Deferred, 30 * time.Second},
-		{"tiny retry-after", map[string]string{"X-Sandboxd-Refusal": "draining", "Retry-After": "1"}, stage.Deferred, 5 * time.Second},
-		{"huge retry-after", map[string]string{"X-Sandboxd-Refusal": "draining", "Retry-After": "86400"}, stage.Deferred, 5 * time.Minute},
-		{"date retry-after", map[string]string{"X-Sandboxd-Refusal": "draining", "Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"}, stage.Deferred, 30 * time.Second},
-		{"memory floor", map[string]string{"X-Sandboxd-Refusal": "memory-floor"}, stage.Deferred, 30 * time.Second},
-		{"state unavailable", map[string]string{"X-Sandboxd-Refusal": "state-unavailable", "Retry-After": "30"}, stage.Failed, 0},
-		{"no refusal", map[string]string{"Retry-After": "30"}, stage.Failed, 0},
+		{"retry-after", unavailable, map[string]string{"X-Sandboxd-Refusal": "draining", "Retry-After": "30"}, stage.Deferred, 30 * time.Second},
+		{"no retry-after", unavailable, map[string]string{"X-Sandboxd-Refusal": "draining"}, stage.Deferred, 30 * time.Second},
+		{"tiny retry-after", unavailable, map[string]string{"X-Sandboxd-Refusal": "draining", "Retry-After": "1"}, stage.Deferred, 5 * time.Second},
+		{"huge retry-after", unavailable, map[string]string{"X-Sandboxd-Refusal": "draining", "Retry-After": "86400"}, stage.Deferred, 5 * time.Minute},
+		{"date retry-after", unavailable, map[string]string{"X-Sandboxd-Refusal": "draining", "Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"}, stage.Deferred, 30 * time.Second},
+		{"memory floor", unavailable, map[string]string{"X-Sandboxd-Refusal": "memory-floor"}, stage.Deferred, 30 * time.Second},
+		{"worker unavailable", unavailable, map[string]string{"X-Sandboxd-Refusal": "worker-unavailable"}, stage.Deferred, 30 * time.Second},
+		{"capacity", conflict, map[string]string{"X-Sandboxd-Refusal": "capacity"}, stage.Deferred, 30 * time.Second},
+		{"capacity on a 503", unavailable, map[string]string{"X-Sandboxd-Refusal": "capacity"}, stage.Failed, 0},
+		{"draining on a 409", conflict, map[string]string{"X-Sandboxd-Refusal": "draining"}, stage.Failed, 0},
+		{"owner conflict", conflict, map[string]string{"Retry-After": "30"}, stage.Failed, 0},
+		{"launch failed", unavailable, map[string]string{"X-Sandboxd-Refusal": "launch-failed", "Retry-After": "30"}, stage.Failed, 0},
+		{"state unavailable", unavailable, map[string]string{"X-Sandboxd-Refusal": "state-unavailable", "Retry-After": "30"}, stage.Failed, 0},
+		{"no refusal", unavailable, map[string]string{"Retry-After": "30"}, stage.Failed, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, be, _ := newFake(t)
-			f.refuse, f.refuseStatus = tc.headers, http.StatusServiceUnavailable
+			f.refuse, f.refuseStatus = tc.headers, tc.status
 			job := newJob(t, 1)
 			var rec recorder
 			rec.attach(&job)
@@ -430,7 +440,10 @@ func TestSandboxdDrainingCreateDefersTheAttempt(t *testing.T) {
 					pending++
 				}
 			}
-			if wantPending := map[bool]int{true: 0, false: 1}[tc.want == stage.Deferred]; pending != wantPending {
+			// A 4xx is definite too, so only an unknown-outcome 5xx keeps
+			// the record for the sweep.
+			definite := tc.want == stage.Deferred || tc.status < 500
+			if wantPending := map[bool]int{true: 0, false: 1}[definite]; pending != wantPending {
 				t.Errorf("%d records pending, want %d", pending, wantPending)
 			}
 		})

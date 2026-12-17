@@ -111,11 +111,20 @@ type HTTPError struct {
 
 // StartedNothing reports a create refused for now with nothing started, so a
 // create later may succeed: the instance is draining before a restart
-// (gitmoot/sandboxd#98), or its host is below its memory floor (checked
-// before any VM exists). A state-unavailable refusal is not one: the
-// ledger itself failed.
+// (gitmoot/sandboxd#98), its host is below its memory floor, no compatible
+// worker is online (all checked before any VM exists), or every compatible
+// worker is full (a 409, sandboxd v0.6.3 and later). Not one: a
+// launch-failed refusal (a VM was started and failed), a state-unavailable
+// one (the ledger itself failed), and a 409 without the capacity header,
+// such as an owner-fence conflict, which retrying can never fix.
 func (e *HTTPError) StartedNothing() bool {
-	return e.Status == http.StatusServiceUnavailable && (e.Refusal == "draining" || e.Refusal == "memory-floor")
+	switch e.Status {
+	case http.StatusServiceUnavailable:
+		return e.Refusal == "draining" || e.Refusal == "memory-floor" || e.Refusal == "worker-unavailable"
+	case http.StatusConflict:
+		return e.Refusal == "capacity"
+	}
+	return false
 }
 
 func (e *HTTPError) Error() string {
