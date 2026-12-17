@@ -194,16 +194,19 @@ agent:
   This limit is shared with `max_running`: three runs of a pipeline with `max_running: 3` run
   their agent stages three at a time only if `max_parallel` is at least 3, which in turn needs the
   sandboxd instance started with `-max-vms 3` or more (and a model gateway behind it that can take
-  three sessions). With a lower `max_parallel`, the extra stages wait here for a slot; a
-  `max_parallel` above `-max-vms` does not queue but makes sandboxd refuse the VM, failing the stage.
+  three sessions). With a lower `max_parallel`, the extra stages wait here for a slot; with a
+  `max_parallel` above `-max-vms`, sandboxd refuses the extra VMs as full and those stages wait as
+  `deferred` attempts (see below), up to the deferral limit, instead of queueing here.
 - **One gateway, many attempts:** an instance has a single host port, and every VM of it reaches
   that port. The runner listens there while any agent stage runs, and gives each attempt its own
   random token. A call is forwarded only while its attempt runs, so one attempt cannot use
   another's model access, and a finished attempt's token stops working at once.
 - **sandboxd refusing for now:** before a restart, sandboxd (v0.6.2 and later) drains: it refuses
   new VMs with HTTP 503 and `X-Sandboxd-Refusal: draining`, starting nothing, until its running
-  VMs end. A host below its memory floor refuses the same way with `X-Sandboxd-Refusal:
-  memory-floor`. stagehand records such an attempt as `deferred`, not `failed`. The stage stays pending, takes no
+  VMs end. Three more refusals also start nothing: a 503 with `X-Sandboxd-Refusal: memory-floor`
+  (the host is below its memory floor) or `worker-unavailable` (no compatible worker is online),
+  and a 409 with `X-Sandboxd-Refusal: capacity` (every compatible worker is full, v0.6.3 and
+  later). stagehand records such an attempt as `deferred`, not `failed`. The stage stays pending, takes no
   slot meanwhile, and tries again after sandboxd's `Retry-After` (30 s without one, kept between 5 s
   and 5 min). Deferred attempts never use the stage's `retry`, and the attempt's time limit starts
   again with each try. A drain lasts at most until the instance's longest VM ends, so if sandboxd
@@ -211,8 +214,9 @@ agent:
   and parks the run, even with `on_fail: continue`, since the runner is at fault and not the stage.
   Only time spent trying counts: a retry that starts more than 5 minutes after its requested time
   (the runner was down, or no slot was free) starts the count again, and so does a resume. Any
-  other refusal (`state-unavailable`, another value, or a 503 without one) is an ordinary failure,
-  and so is a `409` capacity refusal right after a memory-floor one.
+  other refusal (`launch-failed`, `state-unavailable`, another value, or a 503 without one) is an
+  ordinary failure, and so is a 409 without the capacity header (such as an owner conflict, which
+  retrying cannot fix).
 - **Crash recovery:** the sandbox job id is recorded before the VM is requested. Cleanup finds
   VMs by that id in the instance's inventory, so even a VM whose create response was lost gets
   destroyed.
