@@ -98,6 +98,8 @@ func (f *fakeExec) Execute(ctx context.Context, job stage.Job) stage.Result {
 		}
 	case "limit-short": // within the default usage_limit_wait (2m)
 		return stage.Result{Outcome: stage.Limited, Summary: "usage limit (retry after 1m0s): 429", RetryAfter: time.Minute}
+	case "defer": // the backend started nothing (sandboxd draining)
+		return stage.Result{Outcome: stage.Deferred, Summary: "not started, retry after 30s: sandboxd is draining before a restart", RetryAfter: 30 * time.Second}
 	case "limit-long":
 		return stage.Result{Outcome: stage.Limited, Summary: "usage limit (retry after 5h0m0s): 429", RetryAfter: 5 * time.Hour}
 	}

@@ -200,6 +200,15 @@ agent:
   that port. The runner listens there while any agent stage runs, and gives each attempt its own
   random token. A call is forwarded only while its attempt runs, so one attempt cannot use
   another's model access, and a finished attempt's token stops working at once.
+- **sandboxd draining:** before a restart, sandboxd (v0.6.2 and later) drains: it refuses new VMs
+  with HTTP 503 and `X-Sandboxd-Refusal: draining`, starting nothing, until its running VMs end.
+  stagehand records such an attempt as `deferred`, not `failed`. The stage stays pending, takes no
+  slot meanwhile, and tries again after sandboxd's `Retry-After` (30 s without one, kept between 5 s
+  and 5 min). Deferred attempts never use the stage's `retry`, and the attempt's time limit starts
+  again with each try. If sandboxd keeps refusing for an hour without a break, the stage fails and
+  parks the run, even with `on_fail: continue`, since the runner is at fault and not the stage. A
+  resume gives it a fresh hour. Any other refusal (another `X-Sandboxd-Refusal` value, or a 503
+  without one) is an ordinary failure.
 - **Crash recovery:** the sandbox job id is recorded before the VM is requested. Cleanup finds
   VMs by that id in the instance's inventory, so even a VM whose create response was lost gets
   destroyed.
@@ -248,8 +257,9 @@ Unit files and an example config are in [`deploy/`](deploy/).
   don't depend on it still finish. The run ends as `failed` or `blocked`.
 - **`on_fail: continue`:** a stage with it that fails, once its `retry` attempts are spent
   (a timeout included), stays `failed` but does not park the run.
-  - Only the stage's own failure counts. An attempt `interrupted` by a runner stop or crash, or a
-    stored skip list refused on read-back, parks the run at that stage as it would without
+  - Only the stage's own failure counts. An attempt `interrupted` by a runner stop or crash, a
+    stored skip list refused on read-back, or a backend that kept refusing to start the stage
+    (sandboxd draining for over an hour) parks the run at that stage as it would without
     `on_fail`, and a resume reruns it.
   - The stages that need it run as if it had succeeded, without its output: an agent stage writes
     its `output` only when it succeeds, and a failed shell stage's files stay as it left them.

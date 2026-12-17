@@ -30,6 +30,10 @@ const DefaultPoll = 5 * time.Second
 // out (once) instead of skipping its run.
 const DefaultUsageLimitWait = 2 * time.Minute
 
+// DefaultDeferLimit is how long a stage keeps trying again while its
+// execution backend refuses to start it (sandboxd draining) before it fails.
+const DefaultDeferLimit = time.Hour
+
 var (
 	errCancelled = errors.New("cancelled by operator")
 	errStopping  = errors.New("interrupted: the runner stopped while this stage ran")
@@ -54,6 +58,10 @@ type Engine struct {
 	// retrying once; a longer one skips the run. Zero means
 	// DefaultUsageLimitWait.
 	UsageLimitWait time.Duration
+	// DeferLimit is how long a stage's attempts may keep being deferred
+	// (the backend started nothing) before the stage fails. Zero means
+	// DefaultDeferLimit.
+	DeferLimit time.Duration
 
 	mu       sync.Mutex
 	inflight map[flightKey]flight
@@ -124,6 +132,13 @@ func (e *Engine) usageLimitWait() time.Duration {
 		return e.UsageLimitWait
 	}
 	return DefaultUsageLimitWait
+}
+
+func (e *Engine) deferLimit() time.Duration {
+	if e.DeferLimit > 0 {
+		return e.DeferLimit
+	}
+	return DefaultDeferLimit
 }
 
 func (e *Engine) signal() {

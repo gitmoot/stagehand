@@ -107,8 +107,9 @@ type StageDetail struct {
 	Needs      []string        `json:"needs,omitempty"`
 	StartedAt  *time.Time      `json:"started_at"`
 	FinishedAt *time.Time      `json:"finished_at"`
-	// LimitedUntil: the stage waits out (pending) or was skipped by a usage
-	// limit that lasts until then.
+	// LimitedUntil: the stage waits (pending) for a usage limit or a deferred
+	// attempt until then, or was skipped by a usage limit that lasts until
+	// then.
 	LimitedUntil *time.Time `json:"limited_until,omitempty"`
 }
 
@@ -125,7 +126,8 @@ type AttemptDetail struct {
 	Summary      string     `json:"summary,omitempty"`
 	StartedAt    time.Time  `json:"started_at"`
 	FinishedAt   *time.Time `json:"finished_at"`
-	// LimitedUntil: the attempt hit a usage limit that lasts until then.
+	// LimitedUntil: the attempt hit a usage limit that lasts until then, or
+	// was deferred (its backend started nothing) until then.
 	LimitedUntil *time.Time `json:"limited_until,omitempty"`
 }
 

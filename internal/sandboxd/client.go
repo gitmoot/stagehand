@@ -16,6 +16,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -92,13 +93,26 @@ func (c *Client) List(ctx context.Context) ([]Sandbox, error) {
 	return nil, errors.New("sandboxd list: too many pages")
 }
 
-// HTTPError is a definite HTTP answer from sandboxd. For create, a 4xx means
-// no VM was allocated; anything else (5xx, a transport error, a cut response)
-// leaves the outcome unknown.
+// HTTPError is a definite HTTP answer from sandboxd. For create, a 4xx or a
+// draining refusal (Draining) means no VM was allocated; anything else (any
+// other 5xx, a transport error, a cut response) leaves the outcome unknown.
 type HTTPError struct {
 	Op     string
 	Status int
 	Body   string
+	// Refusal is the X-Sandboxd-Refusal header: why sandboxd refused, such
+	// as "draining".
+	Refusal string
+	// RetryAfter is the Retry-After header in seconds, or 0 when absent or
+	// not a whole number of seconds.
+	RetryAfter time.Duration
+}
+
+// Draining reports a create refused because the instance is draining before
+// a restart: sandboxd started nothing, and a create after RetryAfter may
+// succeed (gitmoot/sandboxd#98).
+func (e *HTTPError) Draining() bool {
+	return e.Status == http.StatusServiceUnavailable && e.Refusal == "draining"
 }
 
 func (e *HTTPError) Error() string {
@@ -135,7 +149,11 @@ func (c *Client) Create(ctx context.Context, r CreateRequest) (Sandbox, error) {
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
-		return Sandbox{}, &HTTPError{Op: "create", Status: resp.StatusCode, Body: truncate(raw)}
+		herr := &HTTPError{Op: "create", Status: resp.StatusCode, Body: truncate(raw), Refusal: resp.Header.Get("X-Sandboxd-Refusal")}
+		if secs, err := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Retry-After"))); err == nil && secs > 0 {
+			herr.RetryAfter = time.Duration(secs) * time.Second
+		}
+		return Sandbox{}, herr
 	}
 	var sb Sandbox
 	if err := json.Unmarshal(raw, &sb); err != nil || sb.ID == "" || sb.AccessToken == "" {

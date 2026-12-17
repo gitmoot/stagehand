@@ -58,6 +58,18 @@ type Executor struct {
 	Now func() time.Time
 }
 
+// NotStarted is a Backend error for a run that started nothing because the
+// backend refused for now; the engine tries the stage again after
+// RetryAfter without counting a failure.
+type NotStarted struct {
+	Reason     string
+	RetryAfter time.Duration
+}
+
+func (e NotStarted) Error() string {
+	return fmt.Sprintf("not started, retry after %s: %s", e.RetryAfter, e.Reason)
+}
+
 // errOverBudget is the cancel cause when the usage cap is reached.
 type errOverBudget struct{ spent, limit float64 }
 
@@ -154,6 +166,11 @@ func (x Executor) Execute(ctx context.Context, job stage.Job) stage.Result {
 			msg = c.Error()
 		}
 		return finish(stage.Failed, msg)
+	}
+	var later NotStarted
+	if errors.As(runErr, &later) {
+		res.RetryAfter = later.RetryAfter
+		return finish(stage.Deferred, later.Error())
 	}
 	if runErr != nil {
 		return finish(stage.Failed, "run omp: "+runErr.Error())

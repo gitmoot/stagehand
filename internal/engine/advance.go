@@ -81,13 +81,16 @@ func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, 
 		case store.AttemptFailed:
 			state = store.StageFailed
 			// The retry budget counts attempts since the last resume, less
-			// the ones that only waited out a usage limit.
-			if !run.CancelRequested && st.Attempts-st.RetryBase-st.LimitWaits <= stg.Retry {
+			// the ones that only waited out a usage limit and the ones that
+			// started nothing.
+			if !run.CancelRequested && st.Attempts-st.RetryBase-st.LimitWaits-deferredSince(attempts, st.StageID, st.RetryBase) <= stg.Retry {
 				state = store.StagePending
 				e.Log.Info("stage will retry", "run", run.ID, "stage", st.StageID, "attempt", st.Attempts, "summary", a.Summary)
 			}
 		case store.AttemptLimited:
 			state, summary, limitedUntil = e.foldLimited(run, st, a)
+		case store.AttemptDeferred:
+			state, summary, limitedUntil = e.foldDeferred(run, st, a, attempts)
 		default: // interrupted: never retried automatically
 			state = store.StageFailed
 		}
@@ -290,6 +293,64 @@ func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, 
 	}
 	e.Log.Warn("run parked", "run", run.ID, "state", final, "stage", haltStage, "reason", haltReason)
 	return false, e.Store.FinishRun(ctx, run.ID, final, haltStage, strings.TrimSuffix(haltReason, ": "), e.now())
+}
+
+// foldDeferred decides what an attempt that started nothing (its backend
+// refused for now) does to its stage: the stage stays pending until the
+// attempt's LimitedUntil, then tries again, outside its retry budget and
+// taking no execution slot meanwhile. Once its attempts have been deferred
+// without a break for DeferLimit, the stage fails instead; that failure is
+// the runner's, so on_fail: continue does not cover it. A cancel ends the
+// pending stage as usual.
+func (e *Engine) foldDeferred(run store.Run, st *store.RunStage, a store.Attempt, attempts []store.Attempt) (state, summary string, until *time.Time) {
+	end := e.now()
+	if a.FinishedAt != nil {
+		end = *a.FinishedAt
+	}
+	since := deferredStreakStart(attempts, st.StageID, st.RetryBase, a)
+	if limit := e.deferLimit(); end.Sub(since) >= limit {
+		e.Log.Warn("stage gives up on a backend that refuses to start it", "run", run.ID, "stage", st.StageID, "since", since)
+		return store.StageFailed, fmt.Sprintf("%s (deferred since %s, over %s)", a.Summary, since.UTC().Format(time.RFC3339), limit), nil
+	}
+	next := end
+	if a.LimitedUntil != nil {
+		next = *a.LimitedUntil
+	}
+	e.Log.Info("stage deferred; it tries again later", "run", run.ID, "stage", st.StageID, "attempt", a.Attempt, "until", next, "summary", a.Summary)
+	return store.StagePending, a.Summary, &next
+}
+
+// deferredStreakStart is when the unbroken run of deferred attempts ending
+// with a began: the start of the earliest of them, counting only attempts
+// after number base (the last resume gives the stage a fresh limit).
+func deferredStreakStart(attempts []store.Attempt, stageID string, base int, a store.Attempt) time.Time {
+	since := a.StartedAt
+	byNumber := map[int]store.Attempt{}
+	for _, x := range attempts {
+		if x.StageID == stageID {
+			byNumber[x.Attempt] = x
+		}
+	}
+	for n := a.Attempt - 1; n > base; n-- {
+		x, ok := byNumber[n]
+		if !ok || x.State != store.AttemptDeferred {
+			return since
+		}
+		since = x.StartedAt
+	}
+	return since
+}
+
+// deferredSince counts a stage's deferred attempts after attempt number
+// base (its last resume).
+func deferredSince(attempts []store.Attempt, stageID string, base int) int {
+	n := 0
+	for _, a := range attempts {
+		if a.StageID == stageID && a.Attempt > base && a.State == store.AttemptDeferred {
+			n++
+		}
+	}
+	return n
 }
 
 // foldLimited decides what a usage-limited attempt does to its stage. A
@@ -632,6 +693,10 @@ func (e *Engine) start(ctx context.Context, run store.Run, sp spec.Spec, stg spe
 			}
 		case res.Outcome == stage.Limited:
 			a.State = store.AttemptLimited
+			until := end.Add(res.RetryAfter)
+			a.LimitedUntil = &until
+		case res.Outcome == stage.Deferred:
+			a.State = store.AttemptDeferred
 			until := end.Add(res.RetryAfter)
 			a.LimitedUntil = &until
 		default:
