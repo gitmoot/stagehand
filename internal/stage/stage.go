@@ -23,6 +23,11 @@ const (
 	// limit and asked to retry only after Result.RetryAfter. It is not a
 	// failure of the stage; the engine decides whether to wait or skip.
 	Limited Outcome = "limited"
+	// Deferred means the attempt started nothing: the execution backend
+	// refused for now (a sandboxd instance draining before a restart) and
+	// asked to try again after Result.RetryAfter. It is not a failure of the
+	// stage and does not use its retry budget.
+	Deferred Outcome = "deferred"
 )
 
 // Job is one attempt of one stage.
@@ -68,7 +73,8 @@ type Result struct {
 	Cost         float64
 	InputTokens  int64
 	OutputTokens int64
-	// RetryAfter is how long the provider asked to wait (Limited only).
+	// RetryAfter is how long the provider asked to wait (Limited) or the
+	// backend asked to wait before trying again (Deferred).
 	RetryAfter time.Duration
 	// Skip names downstream stages a succeeded attempt says are not needed
 	// (Succeeded only, #70).

@@ -53,6 +53,10 @@ const (
 	AttemptCancelled   = "cancelled"
 	AttemptInterrupted = "interrupted"
 	AttemptLimited     = "limited"
+	// Deferred means the attempt started nothing because the execution
+	// backend refused for now (sandboxd draining); the stage tries again
+	// after LimitedUntil, outside its retry budget.
+	AttemptDeferred = "deferred"
 )
 
 var (
@@ -400,8 +404,8 @@ type RunStage struct {
 	NeedsJSON  string
 	StartedAt  *time.Time
 	FinishedAt *time.Time
-	// LimitedUntil is set while a stage waits out a usage limit (pending)
-	// and on a stage a usage limit skipped.
+	// LimitedUntil is set while a stage waits out a usage limit or a
+	// deferred attempt (pending), and on a stage a usage limit skipped.
 	LimitedUntil *time.Time
 	// LimitWaits counts the usage limits the stage waited out since it was
 	// created or last resumed; it gets one such wait.
@@ -434,7 +438,8 @@ type Attempt struct {
 	SkipJSON   string
 	StartedAt  time.Time
 	FinishedAt *time.Time
-	// LimitedUntil is when a limited attempt's usage limit ends.
+	// LimitedUntil is when a limited attempt's usage limit ends, or when a
+	// deferred attempt's stage may try again.
 	LimitedUntil *time.Time
 }
 

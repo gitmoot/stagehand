@@ -40,6 +40,10 @@ type fakeSandboxd struct {
 	truncateCreate bool
 	// createDelay allocates only after this long, even if the client left.
 	createDelay time.Duration
+	// refuse, if set, answers every create with these headers and status
+	// and allocates nothing.
+	refuse       map[string]string
+	refuseStatus int
 	// ompHook, if set, runs when omp starts, with the env it was given.
 	ompHook func(env map[string]any)
 	nextID  int
@@ -62,8 +66,15 @@ func (f *fakeSandboxd) handler() http.Handler {
 		json.NewDecoder(r.Body).Decode(&body)
 		meta := body["metadata"].(map[string]any)
 		f.mu.Lock()
-		delay := f.createDelay
+		delay, refuse, status := f.createDelay, f.refuse, f.refuseStatus
 		f.mu.Unlock()
+		if refuse != nil {
+			for k, v := range refuse {
+				w.Header().Set(k, v)
+			}
+			http.Error(w, "refused", status)
+			return
+		}
 		time.Sleep(delay)
 		f.mu.Lock()
 		f.created = append(f.created, body)
@@ -379,6 +390,48 @@ func TestSandboxdAmbiguousCreateIsCleanedUp(t *testing.T) {
 	}
 	if !rec.pending[rec.tracked[0]] {
 		t.Errorf("record released while the create outcome is unknown")
+	}
+}
+
+// A draining sandboxd (gitmoot/sandboxd#98) started nothing: the attempt is
+// deferred for sandboxd's Retry-After (kept within bounds, 30s without one),
+// not failed, and its record is released at once because the outcome is
+// definite. Any other 503 stays an ordinary failure with the outcome unknown.
+func TestSandboxdDrainingCreateDefersTheAttempt(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		headers map[string]string
+		want    stage.Outcome
+		after   time.Duration
+	}{
+		{"retry-after", map[string]string{"X-Sandboxd-Refusal": "draining", "Retry-After": "30"}, stage.Deferred, 30 * time.Second},
+		{"no retry-after", map[string]string{"X-Sandboxd-Refusal": "draining"}, stage.Deferred, 30 * time.Second},
+		{"tiny retry-after", map[string]string{"X-Sandboxd-Refusal": "draining", "Retry-After": "1"}, stage.Deferred, 5 * time.Second},
+		{"huge retry-after", map[string]string{"X-Sandboxd-Refusal": "draining", "Retry-After": "86400"}, stage.Deferred, 5 * time.Minute},
+		{"date retry-after", map[string]string{"X-Sandboxd-Refusal": "draining", "Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"}, stage.Deferred, 30 * time.Second},
+		{"other refusal", map[string]string{"X-Sandboxd-Refusal": "memory-floor", "Retry-After": "30"}, stage.Failed, 0},
+		{"no refusal", map[string]string{"Retry-After": "30"}, stage.Failed, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, be, _ := newFake(t)
+			f.refuse, f.refuseStatus = tc.headers, http.StatusServiceUnavailable
+			job := newJob(t, 1)
+			var rec recorder
+			rec.attach(&job)
+			res := Executor{Backend: be}.Execute(context.Background(), job)
+			if res.Outcome != tc.want || res.RetryAfter != tc.after {
+				t.Fatalf("outcome %s retry after %s (%s); want %s after %s", res.Outcome, res.RetryAfter, res.Summary, tc.want, tc.after)
+			}
+			pending := 0
+			for _, p := range rec.pending {
+				if p {
+					pending++
+				}
+			}
+			if wantPending := map[bool]int{true: 0, false: 1}[tc.want == stage.Deferred]; pending != wantPending {
+				t.Errorf("%d records pending, want %d", pending, wantPending)
+			}
+		})
 	}
 }
 

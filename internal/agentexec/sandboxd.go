@@ -26,6 +26,24 @@ const (
 	settleMargin = 5 * time.Minute
 )
 
+// A draining refusal's wait: sandboxd's Retry-After (30s by default there),
+// or drainRetryDefault without one, kept within [drainRetryMin,
+// drainRetryMax] so neither a typo nor a missing header can make the stage
+// spin or sleep for long.
+const (
+	drainRetryDefault = 30 * time.Second
+	drainRetryMin     = 5 * time.Second
+	drainRetryMax     = 5 * time.Minute
+)
+
+// drainWait is how long to wait after a draining refusal.
+func drainWait(retryAfter time.Duration) time.Duration {
+	if retryAfter <= 0 {
+		return drainRetryDefault
+	}
+	return min(max(retryAfter, drainRetryMin), drainRetryMax)
+}
+
 const (
 	guestHome     = "/home/user"
 	guestWork     = guestHome + "/work"
@@ -132,7 +150,8 @@ func (s Sandboxd) Run(ctx context.Context, req Request, onLine func([]byte)) (in
 		}
 	}
 	// allocationKnown is true once sandboxd has definitively answered the
-	// create (a VM id, or a 4xx refusal). Until then a VM may still appear.
+	// create (a VM id, a 4xx refusal, or a draining refusal). Until then a
+	// VM may still appear.
 	allocationKnown := false
 	// However Run ends, destroy whatever was created under jobID and confirm
 	// it is gone. The record is released only when the allocation is known;
@@ -161,7 +180,7 @@ func (s Sandboxd) Run(ctx context.Context, req Request, onLine func([]byte)) (in
 	})
 	cancelCreate()
 	var refused *sandboxd.HTTPError
-	if err == nil || (errors.As(err, &refused) && refused.Status >= 400 && refused.Status < 500) {
+	if err == nil || (errors.As(err, &refused) && (refused.Status >= 400 && refused.Status < 500 || refused.Draining())) {
 		// The outcome is definite: swap the record for one without a settle
 		// time, so a confirmed destroy can release it at once. Record the
 		// new one before dropping the old.
@@ -172,6 +191,11 @@ func (s Sandboxd) Run(ctx context.Context, req Request, onLine func([]byte)) (in
 			}
 			resource, allocationKnown = known, true
 		}
+	}
+	if refused != nil && refused.Draining() {
+		// sandboxd is draining before a restart and started nothing: the
+		// engine tries again later without counting a failure.
+		return 0, NotStarted{Reason: "sandboxd is draining before a restart", RetryAfter: drainWait(refused.RetryAfter)}
 	}
 	if err != nil {
 		return 0, err
