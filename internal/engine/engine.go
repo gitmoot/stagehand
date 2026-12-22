@@ -487,6 +487,10 @@ type LoopOptions struct {
 	// Done, when set, ends the loop as soon as it reports true after an
 	// advance pass with nothing of the selected work in flight.
 	Done func(context.Context) bool
+	// Yield, when set, hands the work over as soon as it reports true: Loop
+	// starts nothing more, waits for the stages it has running, and returns
+	// with its runs still running, for the next executor to continue.
+	Yield func() bool
 	// UntilIdle returns once no selected run is running (and, with Events,
 	// no enabled pipeline has a queued event left).
 	UntilIdle bool
@@ -525,6 +529,20 @@ func (e *Engine) Loop(ctx context.Context, opts LoopOptions) error {
 		if e.goalMet(ctx, opts, d) {
 			e.foldFinished(ctx, opts, d)
 			return nil
+		}
+		if opts.Yield != nil && opts.Yield() {
+			e.foldFinished(ctx, opts, d)
+			if e.inflightCount() == 0 {
+				return nil
+			}
+			select {
+			case <-ctx.Done():
+				e.stopAll(opts.Only)
+				return ctx.Err()
+			case <-e.wake:
+			case <-time.After(poll):
+			}
+			continue
 		}
 		if d != nil {
 			// Settle what needs no launch first (cancels, finished
