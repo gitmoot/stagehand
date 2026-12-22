@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -163,6 +164,54 @@ func TestTimeoutReportsEngineCause(t *testing.T) {
 	res := Executor{Backend: &fakeBackend{hang: true}}.Execute(ctx, job)
 	if res.Outcome != stage.Failed {
 		t.Fatalf("%+v", res)
+	}
+}
+
+// The runner reads inputs with its own rights and sends them to the model, so
+// a link to a file outside the work folder must fail the stage before the
+// agent starts, and a pipe must not block it.
+func TestInputMustBeARegularFile(t *testing.T) {
+	const secret = "protected-marker"
+	for name, place := range map[string]func(path, outside string) error{
+		"absolute symlink": func(path, outside string) error { return os.Symlink(outside, path) },
+		"relative symlink": func(path, outside string) error {
+			rel, err := filepath.Rel(filepath.Dir(path), outside)
+			if err != nil {
+				return err
+			}
+			return os.Symlink(rel, path)
+		},
+		"directory": func(path, _ string) error { return os.Mkdir(path, 0o700) },
+		"pipe":      func(path, _ string) error { return syscall.Mkfifo(path, 0o600) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			outside := filepath.Join(t.TempDir(), "canary.txt")
+			if err := os.WriteFile(outside, []byte(secret), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			job := newJob(t, 1)
+			job.Stage.Inputs = append(job.Stage.Inputs, "extra.txt")
+			if err := place(filepath.Join(job.WorkDir, "extra.txt"), outside); err != nil {
+				t.Fatal(err)
+			}
+			be := &fakeBackend{lines: []string{msg(`{"ok":true}`, 0.1), end}}
+			done := make(chan stage.Result, 1)
+			go func() { done <- Executor{Backend: be}.Execute(context.Background(), job) }()
+			select {
+			case res := <-done:
+				if res.Outcome != stage.Failed || !strings.Contains(res.Summary, "extra.txt") || !strings.Contains(res.Summary, "regular file") {
+					t.Errorf("%s (%s); want it failed, naming the input", res.Outcome, res.Summary)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("the stage hangs on its input")
+			}
+			if be.sent != 0 || be.got.Files != nil {
+				t.Errorf("the agent started with files %q", be.got.Files)
+			}
+			if log, _ := os.ReadFile(job.LogPath); strings.Contains(string(log), secret) {
+				t.Errorf("the log holds the outside file:\n%s", log)
+			}
+		})
 	}
 }
 
