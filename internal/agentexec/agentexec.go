@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/gitmoot/stagehand/internal/omp"
@@ -101,7 +102,7 @@ func (x Executor) Execute(ctx context.Context, job stage.Job) stage.Result {
 	}
 	files := map[string][]byte{}
 	for _, name := range st.Inputs {
-		raw, err := os.ReadFile(filepath.Join(job.WorkDir, name))
+		raw, err := readInput(filepath.Join(job.WorkDir, name))
 		if err != nil {
 			return fail("input %s: %v (an earlier stage must write it to $STAGEHAND_WORK)", name, err)
 		}
@@ -248,6 +249,27 @@ func buildPrompt(job stage.Job) (string, error) {
 	b.WriteString(st.Output)
 	b.WriteString(": it must be only valid JSON (or one ```json block), with no other text.\n")
 	return b.String(), nil
+}
+
+// readInput reads one input file. Only a regular file will do: the runner
+// reads it with its own rights, usually root's, and hands it to the model, so
+// a symlink an earlier stage copied from outside (a repository, an archive)
+// could otherwise send any file of the host. A pipe would block the runner.
+func readInput(path string) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if errors.Is(err, syscall.ELOOP) {
+		return nil, errors.New("is a symlink; an input must be a regular file")
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if fi, err := f.Stat(); err != nil {
+		return nil, err
+	} else if !fi.Mode().IsRegular() {
+		return nil, errors.New("is not a regular file")
+	}
+	return io.ReadAll(f)
 }
 
 func writeAtomic(path string, data []byte) error {

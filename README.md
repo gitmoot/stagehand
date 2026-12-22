@@ -134,7 +134,8 @@ In production, each attempt of an agent stage runs in a fresh
 [sandboxd](https://github.com/gitmoot/sandboxd) Firecracker VM (strict profile, guest user
 uid 1000), and the VM is destroyed afterwards.
 
-- **What goes into the VM:** only the stage's `inputs`. The VM gets no environment variables and
+- **What goes into the VM:** only the stage's `inputs`, each a regular file: the runner refuses a
+  symlink, which could name any file it can read. The VM gets no environment variables and
   no credentials from the host.
 - **Model calls:** the guest's omp sends them to `http://10.0.2.2:<host-port>`, the only host port
   a sandboxd instance exposes. There, stagehand runs a **run gateway** for the length of the
