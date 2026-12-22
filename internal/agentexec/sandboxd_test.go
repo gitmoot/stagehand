@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -566,6 +567,60 @@ func TestSandboxdRefusedCreateDefersTheAttempt(t *testing.T) {
 			definite := tc.want == stage.Deferred || tc.status < 500
 			if wantPending := map[bool]int{true: 0, false: 1}[definite]; pending != wantPending {
 				t.Errorf("%d records pending, want %d", pending, wantPending)
+			}
+		})
+	}
+}
+
+// sandboxd does not answer (#112): nothing listens, or a tunnel accepts and
+// hangs up because the host behind it is down. No VM can have started, so the
+// attempt is deferred with no record to clean up, and one made once sandboxd
+// is back runs.
+func TestSandboxdNotAnsweringDefersTheAttempt(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		down func(be *Sandboxd, handler http.Handler) (up func())
+	}{
+		{"nothing listens", func(be *Sandboxd, _ http.Handler) func() {
+			live := be.Client
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			be.Client = &sandboxd.Client{BaseURL: "http://" + ln.Addr().String(), APIKey: "key"}
+			ln.Close()
+			return func() { be.Client = live }
+		}},
+		{"tunnel hangs up", func(be *Sandboxd, handler http.Handler) func() {
+			var up atomic.Bool
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if !up.Load() {
+					panic(http.ErrAbortHandler)
+				}
+				handler.ServeHTTP(w, r)
+			}))
+			t.Cleanup(srv.Close)
+			be.Client = &sandboxd.Client{BaseURL: srv.URL, APIKey: "key"}
+			return func() { up.Store(true) }
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, be, _ := newFake(t)
+			f.ompLines = []string{msg(`{"ok":true}`, 0.1), end}
+			up := tc.down(&be, f.handler())
+			job := newJob(t, 1)
+			var rec recorder
+			rec.attach(&job)
+			res := Executor{Backend: be}.Execute(context.Background(), job)
+			if res.Outcome != stage.Deferred || res.RetryAfter != refusedRetryDefault {
+				t.Fatalf("outcome %s retry after %s (%s); want deferred after %s", res.Outcome, res.RetryAfter, res.Summary, refusedRetryDefault)
+			}
+			if len(rec.tracked) != 0 {
+				t.Errorf("tracked %v; no VM was asked for", rec.tracked)
+			}
+			up()
+			if res := (Executor{Backend: be}).Execute(context.Background(), job); res.Outcome != stage.Succeeded {
+				t.Errorf("once sandboxd answers: %s (%s)", res.Outcome, res.Summary)
 			}
 		})
 	}

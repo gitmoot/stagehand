@@ -139,6 +139,21 @@ type CreateRequest struct {
 	Metadata   map[string]string
 }
 
+// Ping reports whether anything answers HTTP at BaseURL; any status will do.
+// It starts nothing, so unlike a create that got no answer, its failure says
+// for certain that there is no VM.
+func (c *Client) Ping(ctx context.Context) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+"/health", nil)
+	if err != nil {
+		return err
+	}
+	resp, err := c.http().Do(req)
+	if err != nil {
+		return fmt.Errorf("sandboxd ping: %w", err)
+	}
+	return resp.Body.Close()
+}
+
 // Create starts a VM.
 func (c *Client) Create(ctx context.Context, r CreateRequest) (Sandbox, error) {
 	secs := int(r.Timeout / time.Second)
