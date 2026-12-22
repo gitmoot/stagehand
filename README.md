@@ -218,6 +218,10 @@ agent:
   other refusal (`launch-failed`, `state-unavailable`, another value, or a 503 without one) is an
   ordinary failure, and so is a 409 without the capacity header (such as an owner conflict, which
   retrying cannot fix).
+- **sandboxd not answering:** before it asks for a VM, stagehand checks that sandboxd answers at
+  all. If not (its host is rebooting, or the tunnel to it is down), nothing was started, and the
+  attempt is `deferred` like a refusal, with the same limit. A create that sandboxd was sent but
+  never answered is still an ordinary failure: it may have started a VM.
 - **sandboxd restarting mid-stage:** omp runs as a tagged command (the sandbox job id). If its
   output stream is cut without an end (sandboxd v0.7.0 and later restarting with its VMs kept),
   stagehand re-attaches with `process.Process/Connect` from the bytes it already received on each

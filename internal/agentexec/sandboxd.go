@@ -21,7 +21,10 @@ import (
 
 // createWindow bounds a create request; sandboxd's own template-ready limit
 // is 3 minutes. settleMargin covers clock skew and sandboxd's 1s TTL sweep.
+// pingWindow bounds the check that sandboxd answers at all: a tunnel to a
+// host that went down can accept a connection and stay silent.
 const (
+	pingWindow   = 10 * time.Second
 	createWindow = 5 * time.Minute
 	settleMargin = 5 * time.Minute
 )
@@ -145,6 +148,16 @@ func (s Sandboxd) Run(ctx context.Context, req Request, onLine func([]byte)) (in
 		return 0, err
 	}
 	defer gw.Close()
+
+	// While its host reboots, sandboxd refuses nothing: it does not answer. A
+	// create that got no answer may have started a VM, so ask first, with a
+	// request that cannot (#112).
+	pingCtx, cancelPing := context.WithTimeout(ctx, pingWindow)
+	err = s.Client.Ping(pingCtx)
+	cancelPing()
+	if err != nil {
+		return 0, NotStarted{Reason: "sandboxd does not answer: " + err.Error(), RetryAfter: refusedRetryDefault}
+	}
 
 	ttl := s.maxTTL()
 	if deadline, ok := ctx.Deadline(); ok {
@@ -278,7 +291,8 @@ func (s Sandboxd) Run(ctx context.Context, req Request, onLine func([]byte)) (in
 // drain waits for the live VMs, and a full instance frees a slot as its VMs
 // end (stagehand's own instances are dedicated, with max_parallel no higher
 // than -max-vms), none of them outliving MaxTTL. refusalSlack adds the time
-// to restart, the create window and the cleanup sweep's settle margin. A
+// to restart, the create window and the cleanup sweep's settle margin. An
+// instance that does not answer is deferred within the same limit. A
 // refusal that outlasts that (a worker that stays offline, memory that never
 // frees, a stuck drain) needs an operator, which a parked run asks for.
 func (s Sandboxd) DeferLimit() time.Duration { return s.maxTTL() + refusalSlack }
