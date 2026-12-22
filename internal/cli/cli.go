@@ -266,6 +266,11 @@ func open(ctx context.Context, home, configPath string, stderr io.Writer) (*app,
 
 func (a *app) close() { _ = a.store.Close() }
 
+func (a *app) lockPath() string { return filepath.Join(a.home, "stagehand.lock") }
+
+// serveClaimed is the Yield of every command that runs stages itself.
+func (a *app) serveClaimed() bool { return homelock.ServeClaimed(a.lockPath()) }
+
 // baseEnv is the non-secret environment every shell stage gets.
 func baseEnv() []string {
 	path := os.Getenv("PATH")
@@ -621,7 +626,7 @@ func (a *app) cancel(ctx context.Context, args []string) error {
 	}
 	// If no process holds the lock, finish the cancel here; otherwise the
 	// process executing the run stops it.
-	lock, err := homelock.TryAcquire(filepath.Join(a.home, "stagehand.lock"), homelock.ModeCLI)
+	lock, err := homelock.TryAcquire(a.lockPath(), homelock.ModeCLI)
 	if err != nil {
 		if errors.Is(err, homelock.ErrHeld) {
 			fmt.Fprintf(a.stdout, "cancel of run #%d requested; the stagehand process executing it stops it\n", id)
@@ -723,17 +728,29 @@ const lockPoll = time.Second
 // While `serve` holds the lock it is serve's job: execute returns false at
 // once, or with wait polls until the run settles (taking over if serve goes
 // away). While another command holds the lock, execute waits for it, since
-// that command only runs its own runs.
+// that command only runs its own runs. When a serve starts while this process
+// executes the run, the running stages finish here, serve continues the run,
+// and execute waits for it even without wait: its caller expects the result.
 func (a *app) execute(ctx context.Context, id int64, wait bool) (bool, error) {
 	announced := false
 	for {
-		lock, err := homelock.TryAcquire(filepath.Join(a.home, "stagehand.lock"), homelock.ModeCLI)
+		lock, err := homelock.TryAcquire(a.lockPath(), homelock.ModeCLI)
 		if err == nil {
-			defer lock.Release()
-			if err := a.engine.Recover(ctx); err != nil {
+			err := a.engine.Recover(ctx)
+			if err == nil {
+				err = a.engine.Loop(ctx, engine.LoopOptions{Only: map[int64]bool{id: true}, Yield: a.serveClaimed, UntilIdle: true})
+			}
+			lock.Release()
+			if err != nil {
 				return true, err
 			}
-			return true, a.engine.Loop(ctx, engine.LoopOptions{Only: map[int64]bool{id: true}, UntilIdle: true})
+			r, err := a.store.GetRun(ctx, id)
+			if err != nil || r.State != store.RunRunning {
+				return true, err
+			}
+			fmt.Fprintf(a.stderr, "stagehand serve is starting: it continues run #%d; waiting for the result\n", id)
+			wait = true
+			continue
 		}
 		var held *homelock.HeldError
 		if !errors.As(err, &held) {
@@ -772,14 +789,13 @@ func (a *app) serve(ctx context.Context, args []string) error {
 	if _, err := parse(fs, args, 0, "serve [--status-addr 127.0.0.1:PORT] [--trigger-addr 127.0.0.1:PORT [--trigger-allow-remote]] [--poll 5s]"); err != nil {
 		return err
 	}
-	lock, err := homelock.TryAcquire(filepath.Join(a.home, "stagehand.lock"), homelock.ModeServe)
+	claim, err := homelock.ClaimServe(a.lockPath())
 	if err != nil {
 		return err
 	}
-	defer lock.Release()
-	if err := a.engine.Recover(ctx); err != nil {
-		return err
-	}
+	defer claim.Release()
+	// The listeners need no home lock (any process may read the store and
+	// queue events), so they answer while serve waits for it.
 	if *statusAddr != "" {
 		srv, err := a.statusServer(*statusAddr)
 		if err != nil {
@@ -793,6 +809,20 @@ func (a *app) serve(ctx context.Context, args []string) error {
 			return err
 		}
 		defer srv.Close()
+	}
+	lock, err := claim.Acquire(ctx, func(held *homelock.HeldError) {
+		a.log.Warn("waiting for another stagehand command to finish its running stages; no stage or schedule starts until then", "pid", held.PID)
+	})
+	if errors.Is(err, context.Canceled) {
+		a.log.Info("stopped")
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer lock.Release()
+	if err := a.engine.Recover(ctx); err != nil {
+		return err
 	}
 	a.engine.Poll = *poll
 	a.log.Info("serving", "home", a.home, "version", buildinfo.String())
@@ -813,7 +843,7 @@ func (a *app) tick(ctx context.Context, args []string) error {
 	if _, err := parse(flag.NewFlagSet("tick", flag.ContinueOnError), args, 0, "tick"); err != nil {
 		return err
 	}
-	lock, err := homelock.TryAcquire(filepath.Join(a.home, "stagehand.lock"), homelock.ModeCLI)
+	lock, err := homelock.TryAcquire(a.lockPath(), homelock.ModeCLI)
 	if errors.Is(err, homelock.ErrHeld) {
 		fmt.Fprintln(a.stdout, "another stagehand process is running; nothing to do")
 		return nil
@@ -825,7 +855,7 @@ func (a *app) tick(ctx context.Context, args []string) error {
 	if err := a.engine.Recover(ctx); err != nil {
 		return err
 	}
-	return a.engine.Loop(ctx, engine.LoopOptions{Schedule: true, Events: true, UntilIdle: true})
+	return a.engine.Loop(ctx, engine.LoopOptions{Schedule: true, Events: true, Yield: a.serveClaimed, UntilIdle: true})
 }
 
 // statusServer serves GET /status on a loopback address only.

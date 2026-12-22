@@ -532,6 +532,10 @@ version
   - **Another one-off command holds it:** `run` and `resume` wait for the lock, then run their
     own stages. They are never left queued with nobody to run them.
   - **Nobody holds it:** the command runs the stages itself and returns when the run ends.
+  - **`serve` starts while a one-off command holds it:** `serve` waits, already answering on
+    `--status-addr` and `--trigger-addr`, and no other command takes the lock before it. The
+    holder lets its running stages finish and starts no more; `serve` continues its runs, and
+    the command still waits for the result. A second `serve` for the same home is refused.
 - **Exit status:** whenever `run` or `resume` reports a finished run (it ran here, it waited,
   or another process settled it first), it prints the run and exits non-zero unless the run
   succeeded: 75 when a usage limit skipped it, 130 when interrupted, 1 otherwise. A queued

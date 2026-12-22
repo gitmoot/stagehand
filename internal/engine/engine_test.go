@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -390,6 +391,72 @@ func TestStoppingRunnerParksRunAsInterrupted(t *testing.T) {
 	if h.ex.callCount("a") != 1 {
 		t.Errorf("interrupted stage was retried: %d calls", h.ex.callCount("a"))
 	}
+}
+
+// Yield hands a run over between stages: the running stage finishes, nothing
+// more starts, and the run is left running for the next executor. A runner
+// stopped meanwhile parks its run as interrupted, as it does without Yield.
+func TestYieldFinishesTheRunningStageAndStartsNoMore(t *testing.T) {
+	setup := func(t *testing.T) (*harness, int64, context.CancelFunc, chan error) {
+		h := newHarness(t, map[string][]string{"a": {"ok-later"}})
+		h.ex.started, h.ex.release = make(chan string, 10), make(chan struct{})
+		h.add("name: p\nstages:\n  - {id: a, cmd: x}\n  - {id: b, cmd: x, needs: [a]}\n", false)
+		id := h.start("p")
+		var yield atomic.Bool
+		asked := make(chan struct{})
+		opts := LoopOptions{Only: map[int64]bool{id: true}, UntilIdle: true, Yield: func() bool {
+			if !yield.Load() {
+				return false
+			}
+			select {
+			case asked <- struct{}{}:
+			default:
+			}
+			return true
+		}}
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		errc := make(chan error, 1)
+		go func() { errc <- h.eng.Loop(ctx, opts) }()
+		<-h.ex.started
+		yield.Store(true)
+		// Asked twice: Loop went round with the stage still running.
+		for range 2 {
+			select {
+			case <-asked:
+			case err := <-errc:
+				t.Fatalf("Loop returned (%v) with a stage running", err)
+			}
+		}
+		return h, id, cancel, errc
+	}
+
+	t.Run("handed over", func(t *testing.T) {
+		h, id, _, errc := setup(t)
+		close(h.ex.release)
+		if err := <-errc; err != nil {
+			t.Fatal(err)
+		}
+		if d, _ := h.eng.Run(context.Background(), id); d.State != store.RunRunning || h.ex.callCount("b") != 0 {
+			t.Fatalf("run %s, b started %d times; want it running with b not started", d.State, h.ex.callCount("b"))
+		}
+		if err := h.eng.Recover(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if d := h.runToEnd(id); d.State != store.RunSucceeded || h.ex.callCount("a") != 1 {
+			t.Errorf("next executor: run %s, a ran %d times; want succeeded, once", d.State, h.ex.callCount("a"))
+		}
+	})
+	t.Run("stopped meanwhile", func(t *testing.T) {
+		h, id, cancel, errc := setup(t)
+		cancel()
+		if err := <-errc; !errors.Is(err, context.Canceled) {
+			t.Fatalf("Loop: %v", err)
+		}
+		if d, _ := h.eng.Run(context.Background(), id); d.State != store.RunFailed || !strings.Contains(d.HaltReason, "interrupted") {
+			t.Errorf("run %s (%s), want failed as interrupted", d.State, d.HaltReason)
+		}
+	})
 }
 
 func TestRecoverParksCrashedAttemptAndCleansItsResource(t *testing.T) {

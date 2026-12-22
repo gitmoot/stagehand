@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strconv"
 	"text/tabwriter"
 	"time"
@@ -94,16 +93,17 @@ func (a *app) drainEvent(ctx context.Context, pipeline string, id int64) (int64,
 		if ev.State == store.EventStarted && settled(ctx) {
 			return ev.RunID, nil
 		}
-		lock, err := homelock.TryAcquire(filepath.Join(a.home, "stagehand.lock"), homelock.ModeCLI)
+		lock, err := homelock.TryAcquire(a.lockPath(), homelock.ModeCLI)
 		if err == nil {
 			// Loop checks Done before dispatching anything, so if the run
 			// settled while another process held the lock, nothing newer is
 			// started here. EventsThrough keeps it to this event, the ones
 			// before it and the runs created before its run: newer events,
-			// manual runs and resumes are left to the dispatcher.
+			// manual runs and resumes are left to the dispatcher. When a
+			// serve starts, Loop yields and the wait goes on below.
 			rerr := a.engine.Recover(ctx)
 			if rerr == nil {
-				rerr = a.engine.Loop(ctx, engine.LoopOptions{Events: true, Pipeline: pipeline, EventsThrough: id, Done: settled, UntilIdle: true})
+				rerr = a.engine.Loop(ctx, engine.LoopOptions{Events: true, Pipeline: pipeline, EventsThrough: id, Done: settled, Yield: a.serveClaimed, UntilIdle: true})
 			}
 			lock.Release()
 			if rerr != nil {
