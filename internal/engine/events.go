@@ -191,6 +191,10 @@ func (e *Engine) startEvents(ctx context.Context, only string, yieldToSchedule b
 		if running >= limit {
 			continue
 		}
+		if full, err := e.dayFull(ctx, p); err != nil || full {
+			errs = append(errs, err)
+			continue // the events wait for the next UTC day
+		}
 		sp, err := spec.Load(p.SpecYAML)
 		if err != nil {
 			continue
@@ -230,6 +234,17 @@ func (e *Engine) startEvents(ctx context.Context, only string, yieldToSchedule b
 		}
 	}
 	return created, errors.Join(errs...)
+}
+
+// dayFull reports whether the pipeline has used its max_runs_per_day. It
+// spares a full pipeline a write transaction on every poll; admission checks
+// the ceiling again.
+func (e *Engine) dayFull(ctx context.Context, p store.Pipeline) (bool, error) {
+	if p.MaxRunsPerDay == 0 {
+		return false, nil
+	}
+	n, err := e.Store.StartsOn(ctx, p.Name, e.now())
+	return n >= p.MaxRunsPerDay, err
 }
 
 // scheduleCanFire reports whether the pipeline's schedule is due and may

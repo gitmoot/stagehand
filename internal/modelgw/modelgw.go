@@ -142,9 +142,10 @@ type Gateway struct {
 
 // Limit caps the calls a session may forward.
 type Limit struct {
-	// Calls is the most requests forwarded, every retry included. 0: no cap.
+	// Calls is the most model calls forwarded, every retry included. A GET
+	// or HEAD is not a call. 0: no cap.
 	Calls int64
-	// Over runs when a request beyond Calls is refused; it may run more than
+	// Over runs when a call beyond Calls is refused; it may run more than
 	// once.
 	Over func()
 }
@@ -349,7 +350,7 @@ func (g *Gateway) release() error {
 	return nil
 }
 
-// Requests is how many authorized requests this session forwarded.
+// Requests is how many model calls this session forwarded.
 func (s *Session) Requests() int64 { return s.s.served.Load() }
 
 // Close revokes the token at once, cuts its in-flight requests, and

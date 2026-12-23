@@ -106,6 +106,8 @@ func TestInvalidSpecs(t *testing.T) {
 		{"tools without a value", "name: p\nstages:\n  - id: a\n    agent: omp\n    prompt: x\n    output: o.json\n    max_cost: 1\n    timeout: 1m\n    tools:\n", "tools has no value"},
 		{"inputs without a tool to open them", "name: p\nstages:\n  - {id: a, agent: omp, prompt: x, inputs: [rows.json], output: o.json, max_cost: 1, timeout: 1m, tools: []}\n", "cannot open them"},
 		{"tools on a shell stage", "name: p\nstages:\n  - {id: a, cmd: 'true', tools: []}\n", "tools is only for agent stages"},
+		{"max_runs_per_day zero", "name: p\nmax_runs_per_day: 0\nstages:\n  - {id: a, cmd: x}\n", "max_runs_per_day 0 must be at least 1"},
+		{"max_runs_per_day without a value", "name: p\nmax_runs_per_day:\nstages:\n  - {id: a, cmd: x}\n", "max_runs_per_day has no value"},
 		{"max_calls zero", "name: p\nstages:\n  - {id: a, agent: omp, prompt: x, output: o.json, max_cost: 1, timeout: 1m, max_calls: 0}\n", "max_calls 0 must be at least 1"},
 		{"max_calls without a value", "name: p\nstages:\n  - {id: a, agent: omp, prompt: x, output: o.json, max_cost: 1, timeout: 1m, max_calls: }\n", "max_calls has no value"},
 		{"max_calls on a shell stage", "name: p\nstages:\n  - {id: a, cmd: 'true', max_calls: 3}\n", "max_calls is only for agent stages"},

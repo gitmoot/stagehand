@@ -30,6 +30,10 @@ type PipelineStatus struct {
 	ActiveRunIDs []int64 `json:"active_run_ids"`
 	// MaxRunning is how many runs may be running at once (#55).
 	MaxRunning int `json:"max_running"`
+	// MaxRunsPerDay is the ceiling on starts per UTC day, absent without
+	// one; RunsToday is how many of them are used (#120).
+	MaxRunsPerDay int `json:"max_runs_per_day,omitempty"`
+	RunsToday     int `json:"runs_today"`
 	// Events is set when the pipeline accepts events.
 	Events       *spec.Events `json:"events,omitempty"`
 	QueuedEvents int          `json:"queued_events"`
@@ -146,6 +150,10 @@ func (e *Engine) Status(ctx context.Context, version string) (Status, error) {
 		} else {
 			ps.Description, ps.Schedule, ps.Events = sp.Description, sp.Schedule, sp.Events
 			ps.MaxRunning = sp.RunLimit()
+			ps.MaxRunsPerDay = sp.DayLimit()
+		}
+		if ps.RunsToday, err = e.Store.StartsOn(ctx, p.Name, out.GeneratedAt); err != nil {
+			return Status{}, err
 		}
 		last, err := e.Store.LastRun(ctx, p.Name)
 		if err != nil {

@@ -179,7 +179,7 @@ func (e *Engine) AddPipeline(ctx context.Context, raw []byte, sourceDir string, 
 	existing, err := e.Store.GetPipeline(ctx, sp.Name)
 	switch {
 	case errors.Is(err, store.ErrNotFound):
-		p := store.Pipeline{Name: sp.Name, SpecYAML: raw, SpecHash: spec.Hash(raw), SourceDir: sourceDir, CreatedAt: now, UpdatedAt: now, MaxRunning: sp.RunLimit()}
+		p := store.Pipeline{Name: sp.Name, SpecYAML: raw, SpecHash: spec.Hash(raw), SourceDir: sourceDir, CreatedAt: now, UpdatedAt: now, MaxRunning: sp.RunLimit(), MaxRunsPerDay: sp.DayLimit()}
 		if enable {
 			p.Enabled = true
 			p.NextDueAt = firstDue(sp.Schedule, now, e.Jitter)
@@ -192,7 +192,7 @@ func (e *Engine) AddPipeline(ctx context.Context, raw []byte, sourceDir string, 
 	}
 	old, _ := spec.Load(existing.SpecYAML)
 	p := existing
-	p.SpecYAML, p.SpecHash, p.SourceDir, p.UpdatedAt, p.MaxRunning = raw, spec.Hash(raw), sourceDir, now, sp.RunLimit()
+	p.SpecYAML, p.SpecHash, p.SourceDir, p.UpdatedAt, p.MaxRunning, p.MaxRunsPerDay = raw, spec.Hash(raw), sourceDir, now, sp.RunLimit(), sp.DayLimit()
 	if enable && !p.Enabled {
 		p.Enabled = true
 		p.NextDueAt = firstDue(sp.Schedule, now, e.Jitter)
@@ -367,7 +367,7 @@ func (e *Engine) Resume(ctx context.Context, runID int64, from string) (pipeline
 			Forced:  explicit && st.StageID == from || st.Forced && !(explicit && rewound[st.StageID]),
 		})
 	}
-	if err := e.Store.ResumeRun(ctx, runID, resets); err != nil {
+	if err := e.Store.ResumeRun(ctx, runID, resets, e.now()); err != nil {
 		return "", err
 	}
 	e.Log.Info("run resumed", "run", runID, "from", from, "stages", ids)

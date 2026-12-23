@@ -180,7 +180,7 @@ func (s *Store) OldestQueuedEvent(ctx context.Context, pipeline string) (*Event,
 // started, atomically. It fails with ErrStale if the pipeline was disabled or
 // replaced after r was built from it (the event stays queued for the next
 // pass), with ErrActiveRun if the pipeline has no free run slot (see
-// checkRunSlot), and with ErrNotFound if the event is no longer queued.
+// takeRunSlot), and with ErrNotFound if the event is no longer queued.
 func (s *Store) CreateEventRun(ctx context.Context, r Run, stageIDs []string, eventID int64) (int64, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -190,7 +190,7 @@ func (s *Store) CreateEventRun(ctx context.Context, r Run, stageIDs []string, ev
 	if err := checkRegistration(ctx, tx, r); err != nil {
 		return 0, err
 	}
-	if err := checkRunSlot(ctx, tx, r.Pipeline, r.Trigger); err != nil {
+	if err := takeRunSlot(ctx, tx, r.Pipeline, r.Trigger, r.CreatedAt); err != nil {
 		return 0, err
 	}
 	res, err := tx.ExecContext(ctx, `INSERT INTO runs (pipeline, trigger, spec_yaml, spec_hash, source_dir, state, created_at, event_id) VALUES (?,?,?,?,?,?,?,?)`,

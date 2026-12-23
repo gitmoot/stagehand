@@ -73,10 +73,13 @@ type Spec struct {
 	Events      *Events   `yaml:"events,omitempty"`
 	// MaxRunning is how many runs of the pipeline may be running at once.
 	// 0 means 1, today's one-run-at-a-time behaviour.
-	MaxRunning int               `yaml:"max_running,omitempty"`
-	EnvFile    string            `yaml:"env_file,omitempty"`
-	Env        map[string]string `yaml:"env,omitempty"`
-	Stages     []Stage           `yaml:"stages"`
+	MaxRunning int `yaml:"max_running,omitempty"`
+	// MaxRunsPerDay is how many runs may start per UTC day, resumes
+	// included. nil: no ceiling. See DayLimit.
+	MaxRunsPerDay *int              `yaml:"max_runs_per_day,omitempty"`
+	EnvFile       string            `yaml:"env_file,omitempty"`
+	Env           map[string]string `yaml:"env,omitempty"`
+	Stages        []Stage           `yaml:"stages"`
 }
 
 // Schedule fires a run every Interval. Jitter adds a random [0, jitter) delay
@@ -111,6 +114,14 @@ func (s Spec) RunLimit() int {
 		return 1
 	}
 	return s.MaxRunning
+}
+
+// DayLimit is MaxRunsPerDay, or 0 when it is left out.
+func (s Spec) DayLimit() int {
+	if s.MaxRunsPerDay == nil {
+		return 0
+	}
+	return *s.MaxRunsPerDay
 }
 
 // Stage is one node of the DAG. Exactly one of Cmd (shell) or Agent is set.
@@ -199,12 +210,14 @@ func Load(raw []byte) (Spec, error) {
 	return s, nil
 }
 
-// refuseBlankLimits rejects a tools or max_calls key without a value. Decoded
-// into a Stage it looks like a missing key, which would grant the default
-// tools, or any number of calls, to a stage whose author meant to limit it.
+// refuseBlankLimits rejects a tools, max_calls or max_runs_per_day key
+// without a value. Decoded into a Spec it looks like a missing key, which
+// would grant the default tools, or any number of calls or runs, where the
+// author meant to set a limit.
 func refuseBlankLimits(raw []byte) error {
 	var doc struct {
-		Stages []struct {
+		MaxRunsPerDay yaml.Node `yaml:"max_runs_per_day"`
+		Stages        []struct {
 			ID       string    `yaml:"id"`
 			Tools    yaml.Node `yaml:"tools"`
 			MaxCalls yaml.Node `yaml:"max_calls"`
@@ -214,6 +227,9 @@ func refuseBlankLimits(raw []byte) error {
 		return fmt.Errorf("parse spec: %w", err)
 	}
 	blank := func(n yaml.Node) bool { return !n.IsZero() && n.ShortTag() == "!!null" }
+	if blank(doc.MaxRunsPerDay) {
+		return errors.New("max_runs_per_day has no value; give a number, or leave max_runs_per_day out for no ceiling")
+	}
 	for _, st := range doc.Stages {
 		if blank(st.Tools) {
 			return fmt.Errorf("stage %q: tools has no value; use [] for no tools, or leave tools out for the default (%s)", st.ID, strings.Join(DefaultAgentTools, ", "))
@@ -264,6 +280,9 @@ func (s Spec) Validate() error {
 	}
 	if s.MaxRunning < 0 || s.MaxRunning > MaxRunningLimit {
 		add("max_running %d must be between 1 and %d (0 means 1)", s.MaxRunning, MaxRunningLimit)
+	}
+	if s.MaxRunsPerDay != nil && *s.MaxRunsPerDay < 1 {
+		add("max_runs_per_day %d must be at least 1", *s.MaxRunsPerDay)
 	}
 	if len(s.Stages) == 0 {
 		add("stages: at least one stage is required")
