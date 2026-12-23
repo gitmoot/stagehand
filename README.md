@@ -658,6 +658,8 @@ WantedBy=multi-user.target
 3. Put the new binary next to the old one, then `mv` it over `/usr/local/bin/stagehand`. Renaming
    on the same filesystem is atomic and avoids "text file busy".
 4. `systemctl start stagehand`, then check `stagehand version` and `GET /status`.
+   The service upgrades the database when it starts. Until then every command of the newer binary
+   that finds a service running on the home refuses to touch an older database.
 
 To roll back, do the same with the previous binary. The database only gets new migrations: an older
 binary refuses a newer schema rather than misreading it (`database schema version N is newer than

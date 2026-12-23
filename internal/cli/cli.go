@@ -217,7 +217,7 @@ func open(ctx context.Context, home, configPath string, stderr io.Writer) (*app,
 	if err != nil {
 		return nil, err
 	}
-	st, err := store.Open(ctx, filepath.Join(home, "stagehand.db"))
+	st, err := store.OpenShared(ctx, filepath.Join(home, "stagehand.db"), func() bool { return homelock.ServeClaimed(lockPath(home)) })
 	if err != nil {
 		return nil, err
 	}
@@ -266,7 +266,9 @@ func open(ctx context.Context, home, configPath string, stderr io.Writer) (*app,
 
 func (a *app) close() { _ = a.store.Close() }
 
-func (a *app) lockPath() string { return filepath.Join(a.home, "stagehand.lock") }
+func (a *app) lockPath() string { return lockPath(a.home) }
+
+func lockPath(home string) string { return filepath.Join(home, "stagehand.lock") }
 
 // serveClaimed is the Yield of every command that runs stages itself.
 func (a *app) serveClaimed() bool { return homelock.ServeClaimed(a.lockPath()) }

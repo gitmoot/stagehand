@@ -83,6 +83,13 @@ type Store struct {
 // Open opens (creating if needed) the database at path and applies
 // migrations.
 func Open(ctx context.Context, path string) (*Store, error) {
+	return OpenShared(ctx, path, func() bool { return false })
+}
+
+// OpenShared is Open for a database a service may be using: while inUse
+// reports so, it refuses to migrate, because the service's own binary could
+// not open the result (#131).
+func OpenShared(ctx context.Context, path string, inUse func() bool) (*Store, error) {
 	dsn := "file:" + path + "?_txlock=immediate" +
 		"&_pragma=busy_timeout(15000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)"
 	db, err := sql.Open("sqlite", dsn)
@@ -93,7 +100,7 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	// connection keeps goroutines in this process from deadlocking each other.
 	db.SetMaxOpenConns(1)
 	s := &Store{db: db}
-	if err := s.migrate(ctx); err != nil {
+	if err := s.migrate(ctx, inUse); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate %s: %w", path, err)
 	}
@@ -219,7 +226,7 @@ var migrations = []string{
 	);`,
 }
 
-func (s *Store) migrate(ctx context.Context) error {
+func (s *Store) migrate(ctx context.Context, inUse func() bool) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -231,6 +238,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	}
 	if version > len(migrations) {
 		return fmt.Errorf("database schema version %d is newer than this binary supports (%d)", version, len(migrations))
+	}
+	if version < len(migrations) && inUse() {
+		return fmt.Errorf("the database has schema version %d and this binary needs %d, but a service is running on it: use the service's binary, or restart the service with this one to upgrade", version, len(migrations))
 	}
 	for i := version; i < len(migrations); i++ {
 		if _, err := tx.ExecContext(ctx, migrations[i]); err != nil {
