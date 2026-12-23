@@ -111,10 +111,11 @@ omp -p --mode=json --no-session --no-skills --no-rules --no-extensions --no-lsp 
   and says that it is data.
   - The files must be UTF-8 text without NUL bytes, and the whole prompt at most 96 KiB. Otherwise
     the stage fails without a model call.
-  - Every `@` in the text is written as `\u0040` and every `^` as `\u005e`, because omp acts on some
-    text in a prompt itself, tools or not: it opens each `@path`, and `^provider/model` names a
-    model. The agent is told so, and in its JSON answer the escapes are `@` and `^` again. For such
-    a stage omp's keywords (`ultrathink` and the like) are switched off.
+  - A few characters in the text are written as JSON escapes (`@` as `\u0040`), because omp acts on
+    some text in a prompt itself, tools or not: it opens each `@path`, `^provider/model` names a
+    model, and icon-font (private-use) characters and `⟦` make it add instructions. The agent is
+    told so, and in its JSON answer the escapes are the plain characters again. For such a stage a
+    small omp settings file goes along that switches omp's keywords (`ultrathink` and the like) off.
   - Your own `prompt` is not changed, so leave `@path` out of it.
 - **Success is read from omp's event stream, not its exit code.** omp exits 0 even when a turn
   fails. A failed turn, a retry omp gave up on, a cut-off answer or a stream with no final
@@ -171,7 +172,7 @@ In production, each attempt of an agent stage runs in a fresh
 [sandboxd](https://github.com/gitmoot/sandboxd) Firecracker VM (strict profile, guest user
 uid 1000), and the VM is destroyed afterwards.
 
-- **What goes into the VM:** only the stage's `inputs`, each a regular file: the runner refuses a
+- **What goes into the VM:** the stage's prompt and its `inputs`, each a regular file: the runner refuses a
   symlink, which could name any file it can read. The VM gets no environment variables and
   no credentials from the host.
 - **Model calls:** the guest's omp sends them to `http://10.0.2.2:<host-port>`, the only host port
