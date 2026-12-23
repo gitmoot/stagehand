@@ -41,6 +41,22 @@ exit 0`)
 	}
 }
 
+// The local executor cannot count model calls, so it must not run a stage
+// that relies on the cap.
+func TestLocalRefusesMaxCalls119(t *testing.T) {
+	ran := filepath.Join(t.TempDir(), "ran")
+	bin := fakeOmp(t, "touch "+ran)
+	job := newJob(t, 1)
+	job.Stage.MaxCalls = ptr(1)
+	res := Executor{Backend: Local{Omp: bin, Dir: t.TempDir()}}.Execute(context.Background(), job)
+	if res.Outcome != stage.Failed || !strings.Contains(res.Summary, "needs the sandboxd executor") {
+		t.Errorf("%s: %s", res.Outcome, res.Summary)
+	}
+	if _, err := os.Stat(ran); err == nil {
+		t.Error("omp ran without its call cap")
+	}
+}
+
 func TestLocalNilEnvInheritsNothing(t *testing.T) {
 	t.Setenv("STAGEHAND_LOCAL_TEST_SECRET", "must-not-leak")
 	bin := fakeOmp(t, `if env | /bin/grep -q STAGEHAND_LOCAL_TEST_SECRET; then a=leaked; else a=clean; fi

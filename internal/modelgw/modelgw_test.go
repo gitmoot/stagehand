@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -43,7 +45,7 @@ var testID = Identity{Pipeline: "p", RunID: 1}
 // closed when the test ends however it ends (Close is idempotent).
 func mustOpen(t *testing.T, g *Gateway, token string) *Session {
 	t.Helper()
-	s, err := g.Open(token, testID)
+	s, err := g.Open(token, testID, Limit{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,7 +95,7 @@ func TestGatewayAdmitsOnlyOpenTokensAndStripsThem(t *testing.T) {
 	token, _ := NewToken()
 	addr := freeAddr(t)
 	g := newGateway(t, addr, up.URL)
-	sess, err := g.Open(token, testID)
+	sess, err := g.Open(token, testID, Limit{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,6 +128,55 @@ func TestGatewayAdmitsOnlyOpenTokensAndStripsThem(t *testing.T) {
 	}
 	if sess.Requests() != 1 {
 		t.Errorf("served %d", sess.Requests())
+	}
+}
+
+// The cap holds however the calls arrive, and one session's cap leaves the
+// others alone.
+func TestGatewayForwardsNoCallBeyondTheLimit(t *testing.T) {
+	var forwarded atomic.Int64
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { forwarded.Add(1) }))
+	defer up.Close()
+	addr := freeAddr(t)
+	g := newGateway(t, addr, up.URL)
+	capped, _ := NewToken()
+	free, _ := NewToken()
+	var over atomic.Int64
+	s1, err := g.Open(capped, testID, Limit{Calls: 5, Over: func() { over.Add(1) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s1.Close()
+	s2, err := g.Open(free, testID, Limit{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+
+	var refused atomic.Int64
+	var wg sync.WaitGroup
+	for range 40 {
+		wg.Go(func() {
+			resp := post(t, addr, capped)
+			defer resp.Body.Close()
+			if resp.StatusCode == http.StatusBadRequest {
+				refused.Add(1)
+			}
+		})
+	}
+	wg.Wait()
+	if forwarded.Load() != 5 || refused.Load() != 35 || over.Load() != 35 {
+		t.Errorf("forwarded %d, refused %d, reported %d; want 5, 35 and 35", forwarded.Load(), refused.Load(), over.Load())
+	}
+	if s1.Requests() != 5 {
+		t.Errorf("Requests %d, want the 5 forwarded", s1.Requests())
+	}
+	for range 7 {
+		resp := post(t, addr, free)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("a session without a cap got %d", resp.StatusCode)
+		}
 	}
 }
 
@@ -164,7 +215,7 @@ func TestGatewaySessionsAreIndependent(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Errorf("other session after a close: status %d, want 200", resp.StatusCode)
 	}
-	if dup, err := g.Open(t2, testID); err == nil {
+	if dup, err := g.Open(t2, testID, Limit{}); err == nil {
 		dup.Close()
 		t.Error("the same token opened twice")
 	}
@@ -248,7 +299,7 @@ func TestGatewayHoldsThePortOnlyWhileSessionsAreOpen(t *testing.T) {
 	other := newGateway(t, addr, "http://127.0.0.1:1")
 	held := mustOpen(t, other, t1)
 	defer held.Close()
-	if _, err := g.Open(t2, testID); err == nil {
+	if _, err := g.Open(t2, testID, Limit{}); err == nil {
 		t.Error("two gateways bound one address")
 	}
 }
@@ -298,7 +349,7 @@ func TestGatewayPortIsFreeRightAfterLastClose(t *testing.T) {
 	g := newGateway(t, addr, "http://127.0.0.1:1")
 	for i := range 300 {
 		token, _ := NewToken()
-		s, err := g.Open(token, testID)
+		s, err := g.Open(token, testID, Limit{})
 		if err != nil {
 			t.Fatalf("iteration %d: %v", i, err)
 		}
@@ -334,12 +385,12 @@ func TestGatewaySendsSessionIdentityNotTheGuests(t *testing.T) {
 	g := newGateway(t, addr, cp.URL)
 	t1, _ := NewToken()
 	t2, _ := NewToken()
-	s1, err := g.Open(t1, Identity{Pipeline: "dossier-research", RunID: 41})
+	s1, err := g.Open(t1, Identity{Pipeline: "dossier-research", RunID: 41}, Limit{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s1.Close()
-	s2, err := g.Open(t2, Identity{Pipeline: "canary", RunID: 7})
+	s2, err := g.Open(t2, Identity{Pipeline: "canary", RunID: 7}, Limit{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -409,7 +460,7 @@ func TestGatewayRefusesIncompleteIdentity(t *testing.T) {
 	g := newGateway(t, freeAddr(t), "http://127.0.0.1:1")
 	for _, id := range []Identity{{}, {Pipeline: "p"}, {RunID: 1}, {Pipeline: "p", RunID: -1}} {
 		token, _ := NewToken()
-		if s, err := g.Open(token, id); err == nil {
+		if s, err := g.Open(token, id, Limit{}); err == nil {
 			s.Close()
 			t.Errorf("Open accepted %+v", id)
 		}
@@ -482,7 +533,7 @@ func TestBindErrorKeepsBothHints(t *testing.T) {
 		t.Skip("kernel port settings unreadable here:", err)
 	}
 	token, _ := NewToken()
-	_, err = g.Open(token, testID)
+	_, err = g.Open(token, testID, Limit{})
 	if err == nil {
 		t.Fatal("bound a held port")
 	}

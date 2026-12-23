@@ -675,6 +675,65 @@ func TestSandboxdCleanupIgnoresOtherResources(t *testing.T) {
 	}
 }
 
+func TestSandboxdStopsAnAttemptOverMaxCalls119(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		maxCalls *int
+		statuses []int
+		outcome  stage.Outcome
+		summary  string
+	}{
+		{"one call too many", ptr(2), []int{200, 200, 400}, stage.Failed, "over max_calls: omp asked for more than 2"},
+		{"exactly the limit", ptr(3), []int{200, 200, 200}, stage.Succeeded, "wrote decisions.json"},
+		{"no limit", nil, []int{200, 200, 200}, stage.Succeeded, "wrote decisions.json"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f, be, addr := newFake(t)
+			f.ompLines = []string{msg(`{"ok":true}`, 0.1), end}
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+			t.Cleanup(up.Close)
+			gw, err := modelgw.NewGateway(addr, up.URL, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			be.Gateway = gw
+			var mu sync.Mutex
+			var statuses []int
+			f.ompHook = func(env map[string]any) {
+				mu.Lock()
+				defer mu.Unlock()
+				for range 3 {
+					req, _ := http.NewRequest("POST", "http://"+addr+"/v1/messages", strings.NewReader("{}"))
+					req.Header.Set("X-Api-Key", fmt.Sprint(env["ANTHROPIC_API_KEY"]))
+					resp, err := http.DefaultClient.Do(req)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					resp.Body.Close()
+					statuses = append(statuses, resp.StatusCode)
+				}
+			}
+			job := newJob(t, 1)
+			job.Stage.MaxCalls = c.maxCalls
+			res := Executor{Backend: be}.Execute(context.Background(), job)
+			if res.Outcome != c.outcome || !strings.HasPrefix(res.Summary, c.summary) {
+				t.Errorf("%s: %s; want %s: %s", res.Outcome, res.Summary, c.outcome, c.summary)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if !slices.Equal(statuses, c.statuses) {
+				t.Errorf("omp's calls got %v, want %v", statuses, c.statuses)
+			}
+			if f.liveCount() != 0 {
+				t.Errorf("%d VMs left", f.liveCount())
+			}
+		})
+	}
+}
+
+func ptr[T any](v T) *T { return &v }
+
 // Two agent attempts run at once through one run gateway: each guest's own
 // token reaches the model while the other attempt is still running, and each
 // model call arrives upstream named by its own attempt's run, whatever the

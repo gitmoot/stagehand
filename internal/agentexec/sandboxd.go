@@ -143,7 +143,8 @@ func (s Sandboxd) Run(ctx context.Context, req Request, onLine func([]byte)) (in
 	if err != nil {
 		return 0, err
 	}
-	gw, err := s.Gateway.Open(token, modelgw.Identity{Pipeline: req.Pipeline, RunID: req.RunID})
+	gw, err := s.Gateway.Open(token, modelgw.Identity{Pipeline: req.Pipeline, RunID: req.RunID},
+		modelgw.Limit{Calls: int64(req.MaxCalls), Over: req.OverCalls})
 	if err != nil {
 		return 0, err
 	}

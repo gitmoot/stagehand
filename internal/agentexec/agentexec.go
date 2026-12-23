@@ -43,6 +43,11 @@ type Request struct {
 	// sends them upstream with every model call (modelgw.Identity).
 	Pipeline string
 	RunID    int64
+	// MaxCalls is the most model calls the run may make, retries included;
+	// 0 is no cap. The backend refuses the call after it and calls
+	// OverCalls.
+	MaxCalls  int
+	OverCalls func()
 }
 
 // Backend runs omp somewhere and streams its stdout, line by line, to
@@ -76,6 +81,13 @@ type errOverBudget struct{ spent, limit float64 }
 
 func (e errOverBudget) Error() string {
 	return fmt.Sprintf("over budget: spent %.4f of max_cost %.4f; the agent was stopped", e.spent, e.limit)
+}
+
+// errOverCalls is the cancel cause when omp asks for more calls than allowed.
+type errOverCalls struct{ limit int }
+
+func (e errOverCalls) Error() string {
+	return fmt.Sprintf("over max_calls: omp asked for more than %d model calls (its own retries count); the agent was stopped", e.limit)
 }
 
 // Execute runs one attempt of an agent stage.
@@ -140,7 +152,12 @@ func (x Executor) Execute(ctx context.Context, job stage.Job) stage.Result {
 			cancel(errOverBudget{spent: spent, limit: st.MaxCost})
 		}
 	}
-	exitCode, runErr := x.Backend.Run(runCtx, Request{Files: files, Args: args, Model: st.Model, Track: job.Track, Release: job.Release, Stderr: logf, Pipeline: job.Pipeline, RunID: job.RunID}, onLine)
+	maxCalls := st.CallLimit()
+	exitCode, runErr := x.Backend.Run(runCtx, Request{
+		Files: files, Args: args, Model: st.Model, Track: job.Track, Release: job.Release, Stderr: logf,
+		Pipeline: job.Pipeline, RunID: job.RunID,
+		MaxCalls: maxCalls, OverCalls: func() { cancel(errOverCalls{limit: maxCalls}) },
+	}, onLine)
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -156,9 +173,10 @@ func (x Executor) Execute(ctx context.Context, job stage.Job) stage.Result {
 		return res
 	}
 
-	var over errOverBudget
-	if cause := context.Cause(runCtx); errors.As(cause, &over) {
-		return finish(stage.Failed, over.Error())
+	var overBudget errOverBudget
+	var overCalls errOverCalls
+	if cause := context.Cause(runCtx); errors.As(cause, &overBudget) || errors.As(cause, &overCalls) {
+		return finish(stage.Failed, cause.Error())
 	}
 	if ctx.Err() != nil {
 		// Timeout or cancel from the engine; the engine's cause wins.
