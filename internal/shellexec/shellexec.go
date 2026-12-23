@@ -143,7 +143,7 @@ func (e Executor) Execute(ctx context.Context, job stage.Job) stage.Result {
 	}
 	res := stage.Result{ExitCode: &code}
 
-	rf, rfErr := readResult(job.ResultPath)
+	rf, rfErr := readResult(job.ResultPath, job.User)
 	switch {
 	case rfErr != nil:
 		res.Outcome = stage.Failed
@@ -190,12 +190,15 @@ func contextSummary(ctx context.Context) string {
 	return "stopped"
 }
 
+// maxResult bounds the result file.
+const maxResult = 1 << 20
+
 // readResult reads the optional result file. A missing file is not an error.
-func readResult(path string) (*ResultFile, error) {
+func readResult(path string, owner *stage.Account) (*ResultFile, error) {
 	if path == "" {
 		return nil, nil
 	}
-	raw, err := stage.ReadFile(path)
+	raw, err := stage.ReadFile(path, maxResult, owner)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}

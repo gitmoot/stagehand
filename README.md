@@ -82,7 +82,7 @@ Agent stage keys (`agent: omp`):
 | `agent` | `omp` |
 | `model`, `effort` | omp `--model` and `--thinking` (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `auto`) |
 | `prompt` or `prompt_file` | The instructions. `prompt_file` is resolved relative to the spec's directory and must be a regular file, not a symlink |
-| `inputs` | Files from `$STAGEHAND_WORK` copied into the agent's working directory. A stage with neither `read` nor `grep` gets their text in its prompt instead (see [Agent stages](#agent-stages)) |
+| `inputs` | Files from `$STAGEHAND_WORK` copied into the agent's working directory, each a regular file of at most 64 MiB. A stage with neither `read` nor `grep` gets their text in its prompt instead (see [Agent stages](#agent-stages)) |
 | `output` | Required. File in `$STAGEHAND_WORK` that the **runner** writes from the agent's final answer, which must be JSON |
 | `tools` | Read-only omp tools: `read`, `web_search`, `grep`, `glob`. Left out: `read, web_search`. An empty list (`tools: []`): no tools at all, so the agent sees only its prompt. `tools:` without a value is an error |
 | `max_cost` | Required. Usage cap per attempt, in omp's list-price units (USD for API pricing) |
@@ -100,10 +100,10 @@ With `user: some-account`, the pipeline's shell stages run with that account's u
 no other groups. They get its `HOME`, `USER` and `LOGNAME`. The account must exist, must not be root,
 and the runner must run as root; otherwise `add` refuses the pipeline.
 
-- **What it may use of stagehand's files:** this run's work folder and result files, which belong to
-  it, and the event file, which it can only read. Other runs, waiting events, the logs and the
-  database stay closed to it. `STAGEHAND_EVENT_FILE` is then a second name of the payload, in the
-  run's own folder.
+- **What it may use of stagehand's files:** this run's work folder, its result files and its event
+  file, which all belong to it. Other runs, waiting events, the logs and the database stay closed to
+  it. `STAGEHAND_EVENT_FILE` is then a copy of the payload, made afresh for every stage.
+- **What the runner takes back:** `inputs` and result files must belong to the account.
 - **What it may use on the rest of the host:** whatever the host gives that account. stagehand does not
   hide files every account can read, block the network, or limit CPU and disk. Give the account rights
   to `cwd`, to the programs it starts, and to every other file it needs.
@@ -309,7 +309,7 @@ Unit files and an example config are in [`deploy/`](deploy/).
   - To stop the run without failing it, a stage can write
     `{"decision":"blocked","summary":"…","needs":["…"]}` to `$STAGEHAND_RESULT`. The file takes
     only `decision` (`succeeded`, `blocked` or `failed`), `summary`, `needs` and `skip`; any other
-    key fails the stage. It must be a regular file, not a symlink.
+    key fails the stage. It must be a regular file, not a symlink, of at most 1 MiB.
   - **Skipping later stages:** a succeeding stage can write `{"skip":["brief-2","look-3"]}` to say
     those stages are not needed.
     - A skipped stage still waits for its own `needs`. Once they succeed it is recorded

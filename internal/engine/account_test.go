@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -49,7 +50,7 @@ func TestAccountReachesOnlyItsOwnRun(t *testing.T) {
 	if err := os.Chmod(filepath.Dir(h.eng.Home), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(h.eng.Home, 0o700); err != nil {
+	if err := os.Chmod(h.eng.Home, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	agent := &answering{}
@@ -95,9 +96,11 @@ stages:
       for p in %q %q %q %q "$(dirname "$STAGEHAND_WORK")/logs" %q %q; do
         if ls "$p" >/dev/null 2>&1 && { test -d "$p" || cat "$p" >/dev/null 2>&1; }; then echo "reads $p" >> reads; fi
       done
-      ! echo x 2>/dev/null >> "$STAGEHAND_EVENT_FILE"
+      # A session of its own, so no terminal of the runner's.
+      test "$(cut -d' ' -f6 /proc/$$/stat)" = $$
       echo "from a command" > /dev/stdout
       printf '{"id":"%%s","home":"%%s","event":"%%s"}' "$(id -u):$(id -g):$(id -G)" "$HOME" "$(cat "$STAGEHAND_EVENT_FILE")" > facts.json
+      echo changed >> "$STAGEHAND_EVENT_FILE"
   - {id: ask, needs: [prepare], agent: omp, prompt: x, inputs: [facts.json], output: answer.json, tools: [read], max_cost: 1, timeout: 1m}
   - id: record
     needs: [ask]
@@ -132,6 +135,17 @@ stages:
 	work := filepath.Join(h.eng.RunDir(run.ID), "work")
 	if reads, err := os.ReadFile(filepath.Join(work, "reads")); err == nil {
 		t.Errorf("the account reaches what is not its own:\n%s", reads)
+	}
+	if info, err := os.Stat(h.eng.Home); err != nil || info.Mode().Perm() != 0o711 {
+		t.Errorf("the home is %v, %v", info.Mode(), err)
+	}
+	// Another account in the same group gets nothing; the account itself does.
+	for uid, want := range map[uint32]bool{acct.UID: true, acct.UID - 1: false} {
+		cmd := exec.Command("/bin/cat", filepath.Join(h.eng.RunDir(run.ID), "event"))
+		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uid, Gid: acct.GID}}
+		if out, err := cmd.Output(); (err == nil) != want {
+			t.Errorf("uid %d reads the event: %q, %v; want %v", uid, out, err, want)
+		}
 	}
 	if got, err := os.ReadFile(filepath.Join(work, "copy")); err != nil || !strings.HasSuffix(string(got), "hello") || !strings.Contains(string(got), "seen") {
 		t.Errorf("the last stage read %q, %v", got, err)

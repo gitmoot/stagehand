@@ -36,8 +36,7 @@ func lookupAccount(name string) (*stage.Account, error) {
 }
 
 // admit lets acct reach one run's folder and own the directories in owned,
-// and nothing else in the home. The way there becomes passable, not listable:
-// home and runs/ for everyone, the run's own folder for the account's group.
+// and nothing else in the home. The way there becomes passable, not listable.
 // Whatever else lies in the home was protected by the home's own mode until
 // now, so it is closed first.
 func (e *Engine) admit(acct *stage.Account, runDir string, owned ...string) error {
@@ -62,15 +61,9 @@ func (e *Engine) admit(acct *stage.Account, runDir string, owned ...string) erro
 			return err
 		}
 	}
-	for _, dir := range []string{e.Home, runs} {
-		info, err := os.Stat(dir)
-		if err != nil {
+	for _, dir := range []string{e.Home, runs, runDir} {
+		if err := os.Chmod(dir, 0o711); err != nil {
 			return err
-		}
-		if perm := info.Mode().Perm(); perm&0o011 != 0o011 {
-			if err := os.Chmod(dir, perm|0o011); err != nil {
-				return err
-			}
 		}
 	}
 	for _, dir := range owned {
@@ -78,22 +71,19 @@ func (e *Engine) admit(acct *stage.Account, runDir string, owned ...string) erro
 			return err
 		}
 	}
-	if err := os.Lchown(runDir, -1, int(acct.GID)); err != nil {
-		return err
-	}
-	return os.Chmod(runDir, 0o710)
+	return nil
 }
 
-// admitEvent gives acct read access to the run's payload under a second name
-// in the run's folder, because events/ stays closed. It is the same file, so
-// nothing is copied, and it goes when the run's folder goes.
+// admitEvent gives acct its own copy of the run's payload in the run's
+// folder, because events/ stays closed. Every stage start makes it afresh, so
+// each stage sees the bytes received whatever an earlier one did to its copy.
+// It goes when the run's folder goes.
 func admitEvent(acct *stage.Account, payload, runDir string) (string, error) {
+	f, err := os.Open(payload)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
 	path := filepath.Join(runDir, "event")
-	if err := os.Link(payload, path); err != nil && !errors.Is(err, fs.ErrExist) {
-		return "", err
-	}
-	if err := os.Lchown(path, -1, int(acct.GID)); err != nil {
-		return "", err
-	}
-	return path, os.Chmod(path, 0o640)
+	return path, stage.WriteFile(path, f, acct)
 }

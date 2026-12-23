@@ -24,6 +24,6 @@ jobs:
         run: go test -race -count=1 ./...
       # A pipeline's own account (user) needs root; the step above skips it.
       - name: account tests as root
-        run: sudo env "PATH=$PATH" go test -count=1 -run Account ./internal/engine/
+        run: sudo env "PATH=$PATH" go test -v -count=1 -run Account ./internal/engine/
       - name: static build
         run: CGO_ENABLED=0 go build -trimpath -o /tmp/stagehand ./cmd/stagehand && /tmp/stagehand version
