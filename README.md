@@ -122,6 +122,20 @@ omp -p --mode=json --no-session --no-skills --no-rules --no-extensions --no-lsp 
 - **Usage cap:** the runner adds up `usage.cost.total` from every assistant message and stops
   omp as soon as the total passes `max_cost`. The stage then fails with `over budget`, and the
   cost so far is recorded. The cap can be overshot by up to the cost of one model call.
+- **Usage record:** `show <run-id> --json` has a `usage` object on every agent attempt, next to its
+  cost and tokens. It is kept when an event run's files are deleted.
+  - `complete`: every call the run gateway forwarded either was refused (a 4xx answer) or is in the
+    attempt's cost and tokens. When it is `false`, those may be too low, for example because a call
+    was cut off or answered with a 5xx, or because omp knows no price for the model.
+    - Not visible here: when a provider's answer breaks off before its first text, omp's auth-gateway
+      asks again by itself and reports only the last answer. What the broken ones used is missing
+      from the totals even when `complete` is `true`.
+  - `model_calls`: how many calls the run gateway forwarded; `null` with the `local` executor, which
+    does not count them.
+  - `models_called`: the models omp's auth-gateway says it called, empty when it does not say. This is
+    not proof of who answered: a provider that answers with another model than it was asked for does
+    not show here, because the auth-gateway does not pass that on.
+  - An attempt during which the runner crashed has no `usage`: nothing is known.
 - **Call cap:** `retry` counts omp runs, not model calls: omp retries a failing call by itself, up to
   about 13 times a minute (omp 19.8.7), until the stage's `timeout`. With `max_calls`, the run
   gateway forwards that many calls, retries included, and refuses the next one. The stage then
@@ -361,9 +375,11 @@ Unit files and an example config are in [`deploy/`](deploy/).
   counts, however it was triggered and however the run ends, and so does every resume, because it
   runs stages again. A skipped run does not count. The count is kept in the database, so restarts,
   `add --replace` and removing the pipeline do not reset it; starts from before the key was set
-  that day count too. Once the day is full, `run` and `resume` are refused, queued events wait, and
-  a schedule that comes due stays due; the next one starts at 00:00 UTC. A raised limit applies at
-  once.
+  that day count too (not those of a stagehand version without this key). Once the day is full,
+  `run` and `resume` are refused, queued events wait, and a schedule that comes due stays due; the
+  next one starts at 00:00 UTC. A raised limit applies at once. `tick` does not wait for the next day, and `trigger --wait` exits **75** (EX_TEMPFAIL) and
+  leaves its event queued. The ceiling belongs to the registered pipeline: after `remove`, resumes of
+  its old runs still count but are not limited.
 - **Crash recovery:** if stagehand stops or crashes during a stage, the next start marks that
   attempt `interrupted` and parks the run. It never retries the stage on its own, because a
   half-done stage may have side effects. A shell stage's command is held until its process group

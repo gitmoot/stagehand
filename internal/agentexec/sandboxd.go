@@ -135,6 +135,10 @@ func (s Sandboxd) maxTTL() time.Duration {
 
 // Run creates a VM, runs omp in it, and destroys it.
 func (s Sandboxd) Run(ctx context.Context, req Request, onLine func([]byte)) (int, error) {
+	var calls modelgw.Calls // none until the gateway opens
+	if req.Calls != nil {
+		defer func() { req.Calls(calls) }()
+	}
 	provider, err := gatewayProvider(req.Model)
 	if err != nil {
 		return 0, err
@@ -148,7 +152,10 @@ func (s Sandboxd) Run(ctx context.Context, req Request, onLine func([]byte)) (in
 	if err != nil {
 		return 0, err
 	}
-	defer gw.Close()
+	defer func() {
+		gw.Close()
+		calls = gw.Calls()
+	}()
 
 	// While its host reboots, sandboxd refuses nothing: it does not answer. A
 	// create that got no answer may have started a VM, so ask first, with a

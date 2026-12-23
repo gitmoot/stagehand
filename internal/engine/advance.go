@@ -675,6 +675,10 @@ func (e *Engine) start(ctx context.Context, run store.Run, sp spec.Spec, stg spe
 		a.ExitCode = res.ExitCode
 		a.Cost, a.InputTokens, a.OutputTokens = res.Cost, res.InputTokens, res.OutputTokens
 		a.Summary = res.Summary
+		if res.Usage != nil {
+			raw, _ := json.Marshal(res.Usage)
+			a.UsageJSON = string(raw)
+		}
 		switch {
 		case errors.Is(cause, errCancelled):
 			a.State, a.Summary = store.AttemptCancelled, errCancelled.Error()
@@ -831,7 +835,7 @@ func (e *Engine) schedule(ctx context.Context) error {
 		if !scheduleCanFire(sp, p, running, scheduled, now) {
 			continue // fire once a scheduled run settles and a slot is free
 		}
-		if full, err := e.dayFull(ctx, p); err != nil || full {
+		if full, err := e.DayFull(ctx, p); err != nil || full {
 			errs = append(errs, err)
 			continue // the slot stays due until the next UTC day
 		}

@@ -21,6 +21,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/gitmoot/stagehand/internal/modelgw"
 	"github.com/gitmoot/stagehand/internal/omp"
 	"github.com/gitmoot/stagehand/internal/stage"
 )
@@ -51,6 +52,10 @@ type Request struct {
 	// OverCalls.
 	MaxCalls  int
 	OverCalls func()
+	// Calls tells what the backend saw of the run's model calls. A backend
+	// that can count them calls it once in every Run, just before it
+	// returns; one that cannot never calls it.
+	Calls func(modelgw.Calls)
 }
 
 // Backend runs omp somewhere and streams its stdout, line by line, to
@@ -108,7 +113,7 @@ func (x Executor) Execute(ctx context.Context, job stage.Job) stage.Result {
 	fail := func(format string, args ...any) stage.Result {
 		msg := fmt.Sprintf(format, args...)
 		fmt.Fprintln(logf, "stagehand:", msg)
-		return stage.Result{Outcome: stage.Failed, Summary: msg}
+		return stage.Result{Outcome: stage.Failed, Summary: msg, Usage: &stage.Usage{Complete: true, ModelCalls: new(int64), Models: []string{}}}
 	}
 
 	files := map[string][]byte{}
@@ -164,7 +169,12 @@ func (x Executor) Execute(ctx context.Context, job stage.Job) stage.Result {
 		}
 	}
 	maxCalls := st.CallLimit()
+	used := &stage.Usage{Models: []string{}}
+	var calls modelgw.Calls
 	exitCode, runErr := x.Backend.Run(runCtx, Request{
+		Calls: func(c modelgw.Calls) {
+			calls, used.ModelCalls, used.Models = c, &c.Forwarded, append(used.Models, c.Models...)
+		},
 		Files: files, Args: args, Model: st.Model, Track: job.Track, Release: job.Release, Stderr: logf,
 		Pipeline: job.Pipeline, RunID: job.RunID,
 		MaxCalls: maxCalls, OverCalls: func() { cancel(errOverCalls{limit: maxCalls}) },
@@ -174,7 +184,10 @@ func (x Executor) Execute(ctx context.Context, job stage.Job) stage.Result {
 	defer mu.Unlock()
 	_ = streamLog.Flush()
 	in, out := stream.Tokens()
-	res := stage.Result{Cost: stream.Cost(), InputTokens: in, OutputTokens: out}
+	// A refused call used nothing. Any other call without an answer that
+	// states its usage (cut off, or made by a tool) makes the totals too low.
+	used.Complete = used.ModelCalls != nil && calls.Forwarded-calls.Refused == int64(stream.Accounted())
+	res := stage.Result{Cost: stream.Cost(), InputTokens: in, OutputTokens: out, Usage: used}
 	if runErr == nil {
 		res.ExitCode = &exitCode
 	}

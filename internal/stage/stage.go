@@ -73,12 +73,29 @@ type Result struct {
 	Cost         float64
 	InputTokens  int64
 	OutputTokens int64
+	// Usage says how far the cost and tokens can be trusted; nil for a
+	// stage that calls no model.
+	Usage *Usage
 	// RetryAfter is how long the provider asked to wait (Limited) or the
 	// backend asked to wait before trying again (Deferred).
 	RetryAfter time.Duration
 	// Skip names downstream stages a succeeded attempt says are not needed
 	// (Succeeded only, #70).
 	Skip []string
+}
+
+// Usage describes an attempt's model calls (#121). It is stored and shown as
+// this JSON.
+type Usage struct {
+	// Complete: every forwarded call either was refused or is in the
+	// attempt's cost and tokens. Otherwise those may be too low. Retries
+	// inside omp's auth-gateway are one call here.
+	Complete bool `json:"complete"`
+	// ModelCalls is how many calls were forwarded, nil if nothing counted.
+	ModelCalls *int64 `json:"model_calls"`
+	// Models names the models that were called, as omp's auth-gateway
+	// reports them.
+	Models []string `json:"models_called"`
 }
 
 // Executor runs one attempt. It must return when ctx is done, after stopping

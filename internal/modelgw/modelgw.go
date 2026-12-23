@@ -24,6 +24,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -156,6 +157,38 @@ type session struct {
 	served atomic.Int64
 	ctx    context.Context // cancelled when the session closes
 	cancel context.CancelFunc
+
+	mu      sync.Mutex
+	refused int64
+	models  []string
+}
+
+// headerModel is where omp's auth-gateway names the model it called. The
+// answer's own model field repeats the one that was asked for.
+const headerModel = "X-Litellm-Model-Id"
+
+// answered notes what a forwarded call's response says about it.
+func (s *session) answered(resp *http.Response) error {
+	if !callsModel(resp.Request) {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if resp.StatusCode >= 400 {
+		// A 4xx says the call was refused. A 5xx, or a 499 for a caller that
+		// went away, can also end a call the provider had started to answer.
+		if resp.StatusCode < 499 {
+			s.refused++
+		}
+	} else if m := resp.Header.Get(headerModel); m != "" && !slices.Contains(s.models, m) {
+		s.models = append(s.models, m)
+	}
+	return nil
+}
+
+// callsModel: a GET, such as the model list omp fetches first, does not.
+func callsModel(r *http.Request) bool {
+	return r.Method != http.MethodGet && r.Method != http.MethodHead
 }
 
 // NewGateway validates the addresses; nothing is bound until Open.
@@ -204,6 +237,7 @@ func (g *Gateway) Open(token string, id Identity, limit Limit) (*Session, error)
 	run := strconv.FormatInt(id.RunID, 10)
 	proxy := newProxy(g.up, func(out *http.Request) { setIdentity(out, id.Pipeline, run) })
 	s := &session{proxy: proxy, limit: limit, ctx: ctx, cancel: cancel}
+	proxy.ModifyResponse = s.answered
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if _, dup := g.sessions[key]; dup {
@@ -254,8 +288,7 @@ func (g *Gateway) bind() error {
 				http.NotFound(w, r)
 				return
 			}
-			// A GET, such as the model list omp fetches first, calls no model.
-			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			if callsModel(r) {
 				if n := s.served.Add(1); s.limit.Calls > 0 && n > s.limit.Calls {
 					s.served.Add(-1)
 					s.limit.Over()
@@ -352,6 +385,20 @@ func (g *Gateway) release() error {
 
 // Requests is how many model calls this session forwarded.
 func (s *Session) Requests() int64 { return s.s.served.Load() }
+
+// Calls is what a session saw of its model calls.
+type Calls struct {
+	Forwarded int64
+	Refused   int64    // of those, answered with a 4xx: the call never ran
+	Models    []string // the models called, in order of first use, as omp's auth-gateway names them
+}
+
+// Calls is final once the session is closed.
+func (s *Session) Calls() Calls {
+	s.s.mu.Lock()
+	defer s.s.mu.Unlock()
+	return Calls{Forwarded: s.s.served.Load(), Refused: s.s.refused, Models: slices.Clone(s.s.models)}
+}
 
 // Close revokes the token at once, cuts its in-flight requests, and
 // releases the listener if this was the last open session. Other sessions

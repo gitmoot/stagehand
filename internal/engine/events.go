@@ -191,7 +191,7 @@ func (e *Engine) startEvents(ctx context.Context, only string, yieldToSchedule b
 		if running >= limit {
 			continue
 		}
-		if full, err := e.dayFull(ctx, p); err != nil || full {
+		if full, err := e.DayFull(ctx, p); err != nil || full {
 			errs = append(errs, err)
 			continue // the events wait for the next UTC day
 		}
@@ -236,10 +236,10 @@ func (e *Engine) startEvents(ctx context.Context, only string, yieldToSchedule b
 	return created, errors.Join(errs...)
 }
 
-// dayFull reports whether the pipeline has used its max_runs_per_day. It
+// DayFull reports whether the pipeline has used its max_runs_per_day. It
 // spares a full pipeline a write transaction on every poll; admission checks
 // the ceiling again.
-func (e *Engine) dayFull(ctx context.Context, p store.Pipeline) (bool, error) {
+func (e *Engine) DayFull(ctx context.Context, p store.Pipeline) (bool, error) {
 	if p.MaxRunsPerDay == 0 {
 		return false, nil
 	}
@@ -427,7 +427,8 @@ func randomHex(n int) string {
 	return hex.EncodeToString(b)
 }
 
-// eventsWaiting reports whether any enabled pipeline has a queued event.
+// eventsWaiting reports whether any enabled pipeline has a queued event that
+// may still start today.
 func (e *Engine) eventsWaiting(ctx context.Context, only string) (bool, error) {
 	pipelines, err := e.Store.ListPipelines(ctx)
 	if err != nil {
@@ -435,6 +436,11 @@ func (e *Engine) eventsWaiting(ctx context.Context, only string) (bool, error) {
 	}
 	for _, p := range pipelines {
 		if !p.Enabled || (only != "" && p.Name != only) {
+			continue
+		}
+		if full, err := e.DayFull(ctx, p); err != nil {
+			return false, err
+		} else if full {
 			continue
 		}
 		n, err := e.Store.QueuedEventCount(ctx, p.Name)
@@ -461,7 +467,8 @@ func eventBeforeSchedule(ev *store.Event, p store.Pipeline) bool {
 	return !ev.ReceivedAt.After(*p.NextDueAt)
 }
 
-// scheduleDue reports whether an enabled, scheduled pipeline is due now.
+// scheduleDue reports whether an enabled, scheduled pipeline is due now and
+// may still start today.
 func (e *Engine) scheduleDue(ctx context.Context) (bool, error) {
 	pipelines, err := e.Store.ListPipelines(ctx)
 	if err != nil {
@@ -470,6 +477,11 @@ func (e *Engine) scheduleDue(ctx context.Context) (bool, error) {
 	now := e.now()
 	for _, p := range pipelines {
 		if p.Enabled && p.NextDueAt != nil && !now.Before(*p.NextDueAt) {
+			if full, err := e.DayFull(ctx, p); err != nil {
+				return false, err
+			} else if full {
+				continue
+			}
 			sp, err := spec.Load(p.SpecYAML)
 			if err == nil && sp.Schedule != nil {
 				return true, nil

@@ -119,17 +119,20 @@ type StageDetail struct {
 
 // AttemptDetail is one attempt of a stage.
 type AttemptDetail struct {
-	Attempt      int        `json:"attempt"`
-	State        string     `json:"state"`
-	ExitCode     *int       `json:"exit_code"`
-	Cost         float64    `json:"cost"`
-	InputTokens  int64      `json:"input_tokens"`
-	OutputTokens int64      `json:"output_tokens"`
-	LogPath      string     `json:"log_path"`
-	Resource     string     `json:"resource,omitempty"`
-	Summary      string     `json:"summary,omitempty"`
-	StartedAt    time.Time  `json:"started_at"`
-	FinishedAt   *time.Time `json:"finished_at"`
+	Attempt      int     `json:"attempt"`
+	State        string  `json:"state"`
+	ExitCode     *int    `json:"exit_code"`
+	Cost         float64 `json:"cost"`
+	InputTokens  int64   `json:"input_tokens"`
+	OutputTokens int64   `json:"output_tokens"`
+	// Usage says how far the cost and tokens can be trusted, absent for a
+	// shell stage and for an attempt during which the runner crashed (#121).
+	Usage      json.RawMessage `json:"usage,omitempty"`
+	LogPath    string          `json:"log_path"`
+	Resource   string          `json:"resource,omitempty"`
+	Summary    string          `json:"summary,omitempty"`
+	StartedAt  time.Time       `json:"started_at"`
+	FinishedAt *time.Time      `json:"finished_at"`
 	// LimitedUntil: the attempt hit a usage limit that lasts until then, or
 	// was deferred (its backend started nothing) until then.
 	LimitedUntil *time.Time `json:"limited_until,omitempty"`
@@ -144,13 +147,12 @@ func (e *Engine) Status(ctx context.Context, version string) (Status, error) {
 	}
 	out := Status{GeneratedAt: e.now(), Version: version, Pipelines: []PipelineStatus{}}
 	for _, p := range pipelines {
-		ps := PipelineStatus{Name: p.Name, Enabled: p.Enabled, NextDueAt: p.NextDueAt, SpecHash: p.SpecHash}
+		ps := PipelineStatus{Name: p.Name, Enabled: p.Enabled, NextDueAt: p.NextDueAt, SpecHash: p.SpecHash, MaxRunsPerDay: p.MaxRunsPerDay}
 		if sp, err := spec.Load(p.SpecYAML); err != nil {
 			ps.Error = err.Error()
 		} else {
 			ps.Description, ps.Schedule, ps.Events = sp.Description, sp.Schedule, sp.Events
 			ps.MaxRunning = sp.RunLimit()
-			ps.MaxRunsPerDay = sp.DayLimit()
 		}
 		if ps.RunsToday, err = e.Store.StartsOn(ctx, p.Name, out.GeneratedAt); err != nil {
 			return Status{}, err
@@ -253,7 +255,7 @@ func (e *Engine) Run(ctx context.Context, id int64) (RunDetail, error) {
 	for _, a := range attempts {
 		byStage[a.StageID] = append(byStage[a.StageID], AttemptDetail{
 			Attempt: a.Attempt, State: a.State, ExitCode: a.ExitCode, Cost: a.Cost,
-			InputTokens: a.InputTokens, OutputTokens: a.OutputTokens, LogPath: a.LogPath,
+			InputTokens: a.InputTokens, OutputTokens: a.OutputTokens, Usage: json.RawMessage(a.UsageJSON), LogPath: a.LogPath,
 			Resource: a.Resource, Summary: a.Summary, StartedAt: a.StartedAt, FinishedAt: a.FinishedAt, LimitedUntil: a.LimitedUntil,
 		})
 	}

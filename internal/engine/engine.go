@@ -492,7 +492,7 @@ type LoopOptions struct {
 	// with its runs still running, for the next executor to continue.
 	Yield func() bool
 	// UntilIdle returns once no selected run is running (and, with Events,
-	// no enabled pipeline has a queued event left).
+	// no enabled pipeline has a queued event left that may start today).
 	UntilIdle bool
 }
 
