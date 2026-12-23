@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -27,6 +28,9 @@ const (
 	// ModeCLI is a command executing only its own runs, then exiting.
 	ModeCLI = "cli"
 )
+
+// Path is the lock file of a home.
+func Path(home string) string { return filepath.Join(home, "stagehand.lock") }
 
 // ErrHeld is returned when another process holds the lock.
 var ErrHeld = errors.New("another stagehand process is executing stages for this home")

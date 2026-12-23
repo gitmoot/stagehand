@@ -588,7 +588,9 @@ version
   - **`serve` starts while a one-off command holds it:** `serve` waits, already answering on
     `--status-addr` and `--trigger-addr`, and no other command takes the lock before it. The
     holder lets its running stages finish and starts no more; `serve` continues its runs, and
-    the command still waits for the result. A second `serve` for the same home is refused.
+    the command still waits for the result. A second `serve` for the same home is refused. A
+    `serve` that must first upgrade the database exits instead of waiting (see
+    [Upgrading and rolling back](#upgrading-and-rolling-back)).
 - **Exit status:** whenever `run` or `resume` reports a finished run (it ran here, it waited,
   or another process settled it first), it prints the run and exits non-zero unless the run
   succeeded: 75 when a usage limit skipped it, 130 when interrupted, 1 otherwise. A queued
@@ -651,6 +653,7 @@ Wants=network-online.target
 Environment=HOME=/root
 ExecStart=/usr/local/bin/stagehand --home /var/lib/stagehand serve --status-addr 127.0.0.1:8795
 Restart=on-failure
+RestartSec=10
 KillMode=control-group
 TimeoutStopSec=60
 
@@ -675,8 +678,11 @@ WantedBy=multi-user.target
 3. Put the new binary next to the old one, then `mv` it over `/usr/local/bin/stagehand`. Renaming
    on the same filesystem is atomic and avoids "text file busy".
 4. `systemctl start stagehand`, then check `stagehand version` and `GET /status`.
-   A newer version can refuse a stored spec that an older one accepted. That pipeline has an `error`
-   in the status and a warning in the log, and does not run until it is added again.
+   - The service upgrades the database when it starts. No command of a newer binary, `serve`
+     included, upgrades it while another process runs stages on that home: it exits and changes
+     nothing. If a one-off command is still running, systemd starts the service again until it ends.
+   - A newer version can refuse a stored spec that an older one accepted. That pipeline has an
+     `error` in the status and a warning in the log, and does not run until it is added again.
 
 To roll back, do the same with the previous binary. The database only gets new migrations: an older
 binary refuses a newer schema rather than misreading it (`database schema version N is newer than

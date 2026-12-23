@@ -266,7 +266,7 @@ func open(ctx context.Context, home, configPath string, stderr io.Writer) (*app,
 
 func (a *app) close() { _ = a.store.Close() }
 
-func (a *app) lockPath() string { return filepath.Join(a.home, "stagehand.lock") }
+func (a *app) lockPath() string { return homelock.Path(a.home) }
 
 // serveClaimed is the Yield of every command that runs stages itself.
 func (a *app) serveClaimed() bool { return homelock.ServeClaimed(a.lockPath()) }
@@ -794,6 +794,11 @@ func (a *app) serve(ctx context.Context, args []string) error {
 		return err
 	}
 	defer claim.Release()
+	// With the claim held, no other binary can upgrade the database any more.
+	// One may have since it was opened.
+	if err := a.store.CheckSchema(ctx); err != nil {
+		return err
+	}
 	// The listeners need no home lock (any process may read the store and
 	// queue events), so they answer while serve waits for it.
 	if *statusAddr != "" {

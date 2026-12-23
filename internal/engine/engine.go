@@ -390,11 +390,15 @@ func (e *Engine) Cancel(ctx context.Context, runID int64) error {
 // CleanupInterval is how often Loop retries pending cleanups.
 const CleanupInterval = time.Minute
 
-// Recover finishes attempts a previous process left running: they become
+// Recover makes sure the database is still this binary's, then finishes
+// attempts a previous process left running: they become
 // interrupted (the next advance parks their run). It then sweeps pending
 // cleanups, stopping whatever earlier attempts started (process groups,
 // sandboxes). Call it once after taking the lock, before Loop.
 func (e *Engine) Recover(ctx context.Context) error {
+	if err := e.Store.CheckSchema(ctx); err != nil {
+		return err
+	}
 	attempts, err := e.Store.RunningAttempts(ctx)
 	if err != nil {
 		return err
