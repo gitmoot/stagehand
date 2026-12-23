@@ -140,8 +140,18 @@ type Gateway struct {
 	sessions map[[sha256.Size]byte]*session
 }
 
+// Limit caps the calls a session may forward.
+type Limit struct {
+	// Calls is the most requests forwarded, every retry included. 0: no cap.
+	Calls int64
+	// Over runs when a request beyond Calls is refused; it may run more than
+	// once.
+	Over func()
+}
+
 type session struct {
 	proxy  *httputil.ReverseProxy // forwards with this session's identity
+	limit  Limit
 	served atomic.Int64
 	ctx    context.Context // cancelled when the session closes
 	cancel context.CancelFunc
@@ -172,7 +182,7 @@ type Session struct {
 // upstream. id must be complete: a non-empty Pipeline and a positive RunID;
 // Open refuses anything else. Tokens are compared by their SHA-256, so the
 // lookup leaks nothing about a valid token's bytes.
-func (g *Gateway) Open(token string, id Identity) (*Session, error) {
+func (g *Gateway) Open(token string, id Identity, limit Limit) (*Session, error) {
 	if len(token) < 32 {
 		return nil, errors.New("run gateway: token too short")
 	}
@@ -192,7 +202,7 @@ func (g *Gateway) Open(token string, id Identity) (*Session, error) {
 	// guest's request.
 	run := strconv.FormatInt(id.RunID, 10)
 	proxy := newProxy(g.up, func(out *http.Request) { setIdentity(out, id.Pipeline, run) })
-	s := &session{proxy: proxy, ctx: ctx, cancel: cancel}
+	s := &session{proxy: proxy, limit: limit, ctx: ctx, cancel: cancel}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if _, dup := g.sessions[key]; dup {
@@ -236,7 +246,23 @@ func (g *Gateway) bind() error {
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
 				return
 			}
-			s.served.Add(1)
+			// omp offers to send every turn of a pi-native model over one
+			// WebSocket (GET /v1/tunnel), where no turn could be counted.
+			// Refused, it sends each as a POST of its own.
+			if len(r.Header.Values("Upgrade")) > 0 {
+				http.NotFound(w, r)
+				return
+			}
+			// A GET, such as the model list omp fetches first, calls no model.
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				if n := s.served.Add(1); s.limit.Calls > 0 && n > s.limit.Calls {
+					s.served.Add(-1)
+					s.limit.Over()
+					// omp retries a 429 or a 5xx, but not this.
+					http.Error(w, "call limit reached", http.StatusBadRequest)
+					return
+				}
+			}
 			// The call ends when its attempt does, even mid-stream.
 			ctx, cancel := context.WithCancel(r.Context())
 			defer cancel()

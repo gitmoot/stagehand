@@ -84,6 +84,7 @@ Agent stage keys (`agent: omp`):
 | `output` | Required. File in `$STAGEHAND_WORK` that the **runner** writes from the agent's final answer, which must be JSON |
 | `tools` | Read-only omp tools: `read`, `web_search`, `grep`, `glob`. Left out: `read, web_search`. An empty list (`tools: []`): no tools at all, so the agent sees only its prompt, and the stage takes no `inputs`. `tools:` without a value is an error |
 | `max_cost` | Required. Usage cap per attempt, in omp's list-price units (USD for API pricing) |
+| `max_calls` | The most model calls one attempt may make, at least 1. Left out: no cap (see [Agent stages](#agent-stages)) |
 | `timeout` | Required for agent stages |
 
 Agent stages take no `cwd` or `env_keys`: the agent receives no environment and no secrets.
@@ -110,6 +111,16 @@ omp -p --mode=json --no-session --no-skills --no-rules --no-extensions --no-lsp 
 - **Usage cap:** the runner adds up `usage.cost.total` from every assistant message and stops
   omp as soon as the total passes `max_cost`. The stage then fails with `over budget`, and the
   cost so far is recorded. The cap can be overshot by up to the cost of one model call.
+- **Call cap:** `retry` counts omp runs, not model calls: omp retries a failing call by itself, up to
+  about 13 times a minute (omp 19.8.7), until the stage's `timeout`. With `max_calls`, the run
+  gateway forwards that many calls, retries included, and refuses the next one. The stage then
+  fails with `over max_calls`.
+  - Fetching the model list is not a call. The run gateway refuses omp's offer to send all its
+    turns over one WebSocket, so that each turn is a request it can count.
+  - It counts what stagehand forwards. The model service behind the gateway may try a forwarded
+    call more than once.
+  - It holds per attempt. `retry` and a waited-out usage limit each start a new attempt.
+  - It needs the `sandboxd` executor; with `local` such a stage fails without running omp.
 - **Time limit:** `timeout` applies, and omp also gets `--max-time` set to 90% of the time left,
   so it can report before it is stopped.
 - **Prompt:** the runner adds a short note to the prompt listing the input files and saying the

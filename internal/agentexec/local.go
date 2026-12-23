@@ -3,6 +3,7 @@ package agentexec
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -38,6 +39,9 @@ type Local struct {
 // Run copies the input files into a fresh directory and runs omp there in its
 // own process group.
 func (l Local) Run(ctx context.Context, req Request, onLine func([]byte)) (int, error) {
+	if req.MaxCalls > 0 {
+		return 0, errors.New("max_calls needs the sandboxd executor: a local omp's model calls do not pass the run gateway that counts them")
+	}
 	bin := l.Omp
 	if bin == "" {
 		bin = "omp"

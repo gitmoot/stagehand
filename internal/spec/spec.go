@@ -139,6 +139,9 @@ type Stage struct {
 	Output     string   `yaml:"output,omitempty"`
 	Tools      []string `yaml:"tools,omitempty"`
 	MaxCost    float64  `yaml:"max_cost,omitempty"`
+	// MaxCalls caps one attempt's model calls, omp's own retries included.
+	// nil: no cap. See CallLimit.
+	MaxCalls *int `yaml:"max_calls,omitempty"`
 }
 
 // Kind classifies a validated stage.
@@ -170,6 +173,14 @@ func (s Stage) AgentTools() []string {
 	return slices.Clone(s.Tools)
 }
 
+// CallLimit is MaxCalls, or 0 when it is left out.
+func (s Stage) CallLimit() int {
+	if s.MaxCalls == nil {
+		return 0
+	}
+	return *s.MaxCalls
+}
+
 // Load parses, normalizes and validates raw YAML. Unknown keys are errors so a
 // typo fails at add time instead of being ignored.
 func Load(raw []byte) (Spec, error) {
@@ -179,7 +190,7 @@ func Load(raw []byte) (Spec, error) {
 	if err := dec.Decode(&s); err != nil {
 		return Spec{}, fmt.Errorf("parse spec: %w", err)
 	}
-	if err := refuseBlankTools(raw); err != nil {
+	if err := refuseBlankLimits(raw); err != nil {
 		return Spec{}, err
 	}
 	if err := s.Validate(); err != nil {
@@ -188,22 +199,27 @@ func Load(raw []byte) (Spec, error) {
 	return s, nil
 }
 
-// refuseBlankTools rejects a tools key without a value. Decoded into a Stage
-// it looks like a missing key, which would grant the default tools to a stage
-// whose author may have meant none.
-func refuseBlankTools(raw []byte) error {
+// refuseBlankLimits rejects a tools or max_calls key without a value. Decoded
+// into a Stage it looks like a missing key, which would grant the default
+// tools, or any number of calls, to a stage whose author meant to limit it.
+func refuseBlankLimits(raw []byte) error {
 	var doc struct {
 		Stages []struct {
-			ID    string    `yaml:"id"`
-			Tools yaml.Node `yaml:"tools"`
+			ID       string    `yaml:"id"`
+			Tools    yaml.Node `yaml:"tools"`
+			MaxCalls yaml.Node `yaml:"max_calls"`
 		} `yaml:"stages"`
 	}
 	if err := yaml.Unmarshal(raw, &doc); err != nil {
 		return fmt.Errorf("parse spec: %w", err)
 	}
+	blank := func(n yaml.Node) bool { return !n.IsZero() && n.ShortTag() == "!!null" }
 	for _, st := range doc.Stages {
-		if st.Tools.ShortTag() == "!!null" && !st.Tools.IsZero() {
+		if blank(st.Tools) {
 			return fmt.Errorf("stage %q: tools has no value; use [] for no tools, or leave tools out for the default (%s)", st.ID, strings.Join(DefaultAgentTools, ", "))
+		}
+		if blank(st.MaxCalls) {
+			return fmt.Errorf("stage %q: max_calls has no value; give a number, or leave max_calls out for no cap", st.ID)
 		}
 	}
 	return nil
@@ -370,7 +386,7 @@ func (st Stage) validate() []error {
 		for key, set := range map[string]bool{
 			"model": st.Model != "", "effort": st.Effort != "", "prompt": st.Prompt != "",
 			"prompt_file": st.PromptFile != "", "inputs": len(st.Inputs) > 0, "output": st.Output != "",
-			"tools": st.Tools != nil, "max_cost": st.MaxCost != 0,
+			"tools": st.Tools != nil, "max_cost": st.MaxCost != 0, "max_calls": st.MaxCalls != nil,
 		} {
 			if set {
 				add("%s is only for agent stages", key)
@@ -416,6 +432,9 @@ func (st Stage) validateAgent() []error {
 	}
 	if st.MaxCost <= 0 {
 		add("max_cost is required for agent stages and must be positive")
+	}
+	if st.MaxCalls != nil && *st.MaxCalls < 1 {
+		add("max_calls %d must be at least 1", *st.MaxCalls)
 	}
 	if st.Effort != "" && !slices.Contains(AgentEfforts, st.Effort) {
 		add("effort %q: use one of %s", st.Effort, strings.Join(AgentEfforts, ", "))
