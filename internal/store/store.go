@@ -13,9 +13,11 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/gitmoot/stagehand/internal/homelock"
 	_ "modernc.org/sqlite"
 )
 
@@ -81,15 +83,10 @@ type Store struct {
 }
 
 // Open opens (creating if needed) the database at path and applies
-// migrations.
+// migrations. It migrates only while it holds the lock of the database's
+// home: the binary of a process running stages there could not open the
+// result (#131).
 func Open(ctx context.Context, path string) (*Store, error) {
-	return OpenShared(ctx, path, func() bool { return false })
-}
-
-// OpenShared is Open for a database a service may be using: while inUse
-// reports so, it refuses to migrate, because the service's own binary could
-// not open the result (#131).
-func OpenShared(ctx context.Context, path string, inUse func() bool) (*Store, error) {
 	dsn := "file:" + path + "?_txlock=immediate" +
 		"&_pragma=busy_timeout(15000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)"
 	db, err := sql.Open("sqlite", dsn)
@@ -100,7 +97,7 @@ func OpenShared(ctx context.Context, path string, inUse func() bool) (*Store, er
 	// connection keeps goroutines in this process from deadlocking each other.
 	db.SetMaxOpenConns(1)
 	s := &Store{db: db}
-	if err := s.migrate(ctx, inUse); err != nil {
+	if err := s.migrate(ctx, homelock.Path(filepath.Dir(path))); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate %s: %w", path, err)
 	}
@@ -226,7 +223,21 @@ var migrations = []string{
 	);`,
 }
 
-func (s *Store) migrate(ctx context.Context, inUse func() bool) error {
+// CheckSchema fails when another binary has migrated the database since it
+// was opened. Whoever takes the home lock checks once: from then on nobody
+// else can migrate.
+func (s *Store) CheckSchema(ctx context.Context) error {
+	var version int
+	if err := s.db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
+		return err
+	}
+	if version != len(migrations) {
+		return fmt.Errorf("another binary changed the database's schema version to %d; this one needs %d", version, len(migrations))
+	}
+	return nil
+}
+
+func (s *Store) migrate(ctx context.Context, lockPath string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -239,9 +250,14 @@ func (s *Store) migrate(ctx context.Context, inUse func() bool) error {
 	if version > len(migrations) {
 		return fmt.Errorf("database schema version %d is newer than this binary supports (%d)", version, len(migrations))
 	}
-	if version < len(migrations) && inUse() {
-		return fmt.Errorf("the database has schema version %d and this binary needs %d, but a service is running on it: use the service's binary, or restart the service with this one to upgrade", version, len(migrations))
+	if version == len(migrations) {
+		return nil
 	}
+	lock, err := homelock.TryAcquire(lockPath, homelock.ModeCLI)
+	if err != nil {
+		return fmt.Errorf("the database has schema version %d and this binary needs %d, but it cannot be upgraded now: %w. Use that process's own binary, or stop it; a service restarted with this binary upgrades the database", version, len(migrations), err)
+	}
+	defer lock.Release() // after the commit
 	for i := version; i < len(migrations); i++ {
 		if _, err := tx.ExecContext(ctx, migrations[i]); err != nil {
 			return fmt.Errorf("migration %d: %w", i+1, err)
