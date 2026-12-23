@@ -439,6 +439,9 @@ func (e *Engine) SweepCleanups(ctx context.Context) error {
 				continue
 			}
 			d, err := c.Cleanup(ctx, p.Resource)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			if err != nil {
 				errs = append(errs, fmt.Errorf("%s: %w", kind, err))
 			}
@@ -536,6 +539,12 @@ func (e *Engine) Loop(ctx context.Context, opts LoopOptions) error {
 		}
 		lastSweep = e.now()
 	}
+	// While Loop yields, a sweep runs beside it: a backend can be slow or
+	// silent, and must not delay a cancel or the hand-over. swept is nil
+	// without one; lastSweep belongs to the sweep until swept closes.
+	var swept chan struct{}
+	endSweep := func() {}
+	defer func() { endSweep() }()
 	for {
 		// A caller's goal already met (e.g. its run settled while another
 		// process held the lock) ends the loop before it dispatches work.
@@ -548,39 +557,33 @@ func (e *Engine) Loop(ctx context.Context, opts LoopOptions) error {
 			if e.inflightCount() == 0 {
 				return nil
 			}
-			// The next executor cannot sweep before it has the lock. It must
-			// not wait for this sweep either: a backend can be slow or
-			// silent, so the sweep ends with the last running stage.
-			if e.now().Sub(lastSweep) >= CleanupInterval {
+			// The next executor cannot sweep before it has the lock.
+			if swept == nil && e.now().Sub(lastSweep) >= CleanupInterval {
 				sweepCtx, cancel := context.WithCancel(ctx)
-				swept := make(chan struct{})
+				done := make(chan struct{})
+				swept = done
+				endSweep = func() {
+					cancel()
+					<-done
+					swept = nil
+				}
 				go func() {
-					defer close(swept)
+					defer close(done)
 					sweep(sweepCtx)
 				}()
-				for sweeping := true; sweeping; {
-					if e.inflightCount() == 0 {
-						cancel()
-					}
-					select {
-					case <-swept:
-						sweeping = false
-					case <-e.wake:
-					case <-time.After(poll):
-					}
-				}
-				cancel()
-				continue
 			}
 			select {
 			case <-ctx.Done():
 				e.stopAll(opts.Only)
 				return ctx.Err()
+			case <-swept:
+				endSweep()
 			case <-e.wake:
 			case <-time.After(poll):
 			}
 			continue
 		}
+		endSweep()
 		if d != nil {
 			// Settle what needs no launch first (cancels, finished
 			// attempts, runs that can no longer progress), so a slot that

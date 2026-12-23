@@ -1,11 +1,13 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -1231,9 +1233,13 @@ func TestAStoredSkipListCannotSkipAnUnrelatedStage77(t *testing.T) {
 
 // While a holder finishes its stages for a waiting serve, that serve cannot
 // sweep yet, so the holder still does (#110). A backend that does not answer
-// the sweep must not delay the hand-over.
+// the sweep must delay neither the hand-over nor a cancel.
 func TestYieldingHolderStillSweeps110(t *testing.T) {
-	for name, hangs := range map[string]bool{"backend answers": false, "backend is silent": true} {
+	for name, tc := range map[string]struct{ hangs, cancel bool }{
+		"backend answers":                  {},
+		"backend is silent":                {hangs: true},
+		"backend is silent, run cancelled": {hangs: true, cancel: true},
+	} {
 		t.Run(name, func(t *testing.T) {
 			h := newHarness(t, map[string][]string{"a": {"ok"}, "b": {"ok-later"}})
 			h.ex.keepResource, h.ex.cleanupFails = true, 1
@@ -1242,7 +1248,9 @@ func TestYieldingHolderStillSweeps110(t *testing.T) {
 			if got := pendingResources(t, h); !slices.Equal(got, []string{"fake:a"}) {
 				t.Fatalf("pending %v, want [fake:a]", got)
 			}
-			h.ex.keepResource, h.ex.cleanupHangs = false, hangs
+			h.ex.keepResource, h.ex.cleanupHangs = false, tc.hangs
+			var log bytes.Buffer
+			h.eng.Log = slog.New(slog.NewTextHandler(&log, nil))
 			h.ex.started, h.ex.release = make(chan string, 1), make(chan struct{})
 			h.add("name: q\nstages:\n  - {id: b, cmd: x}\n", false)
 			id := h.start("q")
@@ -1285,17 +1293,26 @@ func TestYieldingHolderStillSweeps110(t *testing.T) {
 			before := swept()
 			late.Store(true)
 			wait("sweep while the holder yields", func() bool { return swept() > before })
-			if !hangs {
+			if !tc.hangs {
 				wait("confirmed cleanup", func() bool { return !slices.Contains(pendingResources(t, h), "fake:a") })
 			}
-			close(h.ex.release)
+			if tc.cancel {
+				if err := h.eng.Cancel(context.Background(), id); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				close(h.ex.release)
+			}
 			select {
 			case err := <-errc:
 				if err != nil {
 					t.Fatal(err)
 				}
 			case <-time.After(10 * time.Second):
-				t.Fatal("the holder waits for its sweep after its last stage ended")
+				t.Fatal("the holder waits for its sweep")
+			}
+			if strings.Contains(log.String(), "level=ERROR") {
+				t.Errorf("ending the sweep is logged as an error:\n%s", log.String())
 			}
 		})
 	}
