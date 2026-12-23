@@ -831,7 +831,7 @@ func (e *Engine) schedule(ctx context.Context) error {
 		if !scheduleCanFire(sp, p, running, scheduled, now) {
 			continue // fire once a scheduled run settles and a slot is free
 		}
-		if full, err := e.dayFull(ctx, p); err != nil || full {
+		if full, err := e.DayFull(ctx, p); err != nil || full {
 			errs = append(errs, err)
 			continue // the slot stays due until the next UTC day
 		}

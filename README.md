@@ -353,7 +353,9 @@ Unit files and an example config are in [`deploy/`](deploy/).
   `add --replace` and removing the pipeline do not reset it; starts from before the key was set
   that day count too. Once the day is full, `run` and `resume` are refused, queued events wait, and
   a schedule that comes due stays due; the next one starts at 00:00 UTC. A raised limit applies at
-  once.
+  once. `tick` does not wait for the next day, and `trigger --wait` exits **75** (EX_TEMPFAIL) and
+  leaves its event queued. The ceiling belongs to the registered pipeline: after `remove`, resumes of
+  its old runs still count but are not limited.
 - **Crash recovery:** if stagehand stops or crashes during a stage, the next start marks that
   attempt `interrupted` and parks the run. It never retries the stage on its own, because a
   half-done stage may have side effects. A shell stage's command is held until its process group

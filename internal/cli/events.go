@@ -62,17 +62,30 @@ func (a *app) trigger(ctx context.Context, args []string) error {
 		return nil
 	}
 	runID, err := a.drainEvent(ctx, ev.Pipeline, ev.ID)
+	if errors.Is(err, errDayFull) {
+		fmt.Fprintf(a.stderr, "event %d stays queued: %v\n", ev.ID, err)
+		if *asJSON {
+			if err := a.printJSON(map[string]any{"duplicate": res.Duplicate, "event": engine.EventRefOf(ev), "state": store.EventQueued, "run_id": 0}); err != nil {
+				return err
+			}
+		}
+		return exitCode(exitTempFail)
+	}
 	if err != nil {
 		return err
 	}
 	return a.finish(ctx, runID, true, *asJSON)
 }
 
+// errDayFull: the pipeline has used its max_runs_per_day, so a queued event
+// cannot start before the next UTC day.
+var errDayFull = errors.New("the pipeline has used its max_runs_per_day; the event starts after 00:00 UTC")
+
 // drainEvent waits until event id has a run that has settled, and returns
-// the run. When no other process executes stages it does the work here,
-// limited to the event's own pipeline (whose events run one at a time, in
-// order), and stops as soon as that run settles: newer arrivals or other
-// pipelines never keep it waiting.
+// the run, or errDayFull once the event cannot start today. When no other
+// process executes stages it does the work here, limited to the event's own
+// pipeline (whose events run one at a time, in order), and stops as soon as
+// that run settles: newer arrivals or other pipelines never keep it waiting.
 func (a *app) drainEvent(ctx context.Context, pipeline string, id int64) (int64, error) {
 	settled := func(ctx context.Context) bool {
 		ev, err := a.store.GetEvent(ctx, id)
@@ -109,11 +122,24 @@ func (a *app) drainEvent(ctx context.Context, pipeline string, id int64) (int64,
 			if rerr != nil {
 				return 0, rerr
 			}
-			continue
-		}
-		var held *homelock.HeldError
-		if !errors.As(err, &held) {
+			if settled(ctx) {
+				continue
+			}
+		} else if held := (*homelock.HeldError)(nil); !errors.As(err, &held) {
 			return 0, err
+		}
+		if ev, err := a.store.GetEvent(ctx, id); err != nil {
+			return 0, err
+		} else if ev.State == store.EventQueued {
+			p, err := a.store.GetPipeline(ctx, pipeline)
+			if err != nil {
+				return 0, err
+			}
+			if full, err := a.engine.DayFull(ctx, p); err != nil {
+				return 0, err
+			} else if full {
+				return 0, errDayFull
+			}
 		}
 		select {
 		case <-ctx.Done():

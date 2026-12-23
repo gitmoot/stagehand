@@ -144,13 +144,12 @@ func (e *Engine) Status(ctx context.Context, version string) (Status, error) {
 	}
 	out := Status{GeneratedAt: e.now(), Version: version, Pipelines: []PipelineStatus{}}
 	for _, p := range pipelines {
-		ps := PipelineStatus{Name: p.Name, Enabled: p.Enabled, NextDueAt: p.NextDueAt, SpecHash: p.SpecHash}
+		ps := PipelineStatus{Name: p.Name, Enabled: p.Enabled, NextDueAt: p.NextDueAt, SpecHash: p.SpecHash, MaxRunsPerDay: p.MaxRunsPerDay}
 		if sp, err := spec.Load(p.SpecYAML); err != nil {
 			ps.Error = err.Error()
 		} else {
 			ps.Description, ps.Schedule, ps.Events = sp.Description, sp.Schedule, sp.Events
 			ps.MaxRunning = sp.RunLimit()
-			ps.MaxRunsPerDay = sp.DayLimit()
 		}
 		if ps.RunsToday, err = e.Store.StartsOn(ctx, p.Name, out.GeneratedAt); err != nil {
 			return Status{}, err
