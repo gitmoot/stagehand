@@ -162,7 +162,7 @@ func (s Sandboxd) Run(ctx context.Context, req Request, onLine func([]byte)) (in
 	// While its host reboots, sandboxd refuses nothing: it does not answer. A
 	// create that got no answer may have started a VM, so ask first, with a
 	// request that cannot (#112).
-	pingCtx, cancelPing := context.WithTimeout(ctx, cmp.Or(0, 10*time.Hour))
+	pingCtx, cancelPing := context.WithTimeout(ctx, cmp.Or(s.PingWindow, 10*time.Second))
 	err = s.Client.Ping(pingCtx)
 	cancelPing()
 	if err != nil {
