@@ -17,7 +17,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf16"
@@ -94,6 +93,10 @@ func (e errOverBudget) Error() string {
 	return fmt.Sprintf("over budget: spent %.4f of max_cost %.4f; the agent was stopped", e.spent, e.limit)
 }
 
+// maxFile bounds an input and a prompt file, so that no stage can fill the
+// runner's memory.
+const maxFile = 64 << 20
+
 // errOverCalls is the cancel cause when omp asks for more calls than allowed.
 type errOverCalls struct{ limit int }
 
@@ -121,7 +124,7 @@ func (x Executor) Execute(ctx context.Context, job stage.Job) stage.Result {
 
 	files := map[string][]byte{}
 	for _, name := range st.Inputs {
-		raw, err := readInput(filepath.Join(job.WorkDir, name))
+		raw, err := stage.ReadFile(filepath.Join(job.WorkDir, name), maxFile, job.User)
 		if err != nil {
 			return fail("input %s: %v (an earlier stage must write it to $STAGEHAND_WORK)", name, err)
 		}
@@ -244,7 +247,7 @@ func (x Executor) Execute(ctx context.Context, job stage.Job) stage.Result {
 	if err != nil {
 		return finish(stage.Failed, err.Error())
 	}
-	if err := writeAtomic(outPath, doc); err != nil {
+	if err := stage.WriteFile(outPath, bytes.NewReader(doc), job.User); err != nil {
 		return finish(stage.Failed, "write output: "+err.Error())
 	}
 	return finish(stage.Succeeded, fmt.Sprintf("wrote %s (%d bytes)", st.Output, len(doc)))
@@ -277,7 +280,7 @@ func buildPrompt(job stage.Job, files map[string][]byte) (string, error) {
 		if !filepath.IsAbs(path) {
 			path = filepath.Join(job.SourceDir, path)
 		}
-		raw, err := readInput(path)
+		raw, err := stage.ReadFile(path, maxFile, nil)
 		if err != nil {
 			return "", fmt.Errorf("prompt_file: %v", err)
 		}
@@ -334,45 +337,4 @@ func inlineInput(b *strings.Builder, name string, raw []byte) error {
 	}
 	fmt.Fprintf(b, "\n</%s>\n", tag)
 	return nil
-}
-
-// readInput reads an input or a prompt file. Only a regular file will do: the runner
-// reads it with its own rights, usually root's, and hands it to the model, so
-// a symlink an earlier stage copied from outside (a repository, an archive)
-// could otherwise send any file of the host. A pipe would block the runner.
-func readInput(path string) ([]byte, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if errors.Is(err, syscall.ELOOP) {
-		return nil, errors.New("is a symlink; it must be a regular file")
-	}
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	if fi, err := f.Stat(); err != nil {
-		return nil, err
-	} else if !fi.Mode().IsRegular() {
-		return nil, errors.New("is not a regular file")
-	}
-	return io.ReadAll(f)
-}
-
-func writeAtomic(path string, data []byte) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Chmod(0o600); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), path)
 }

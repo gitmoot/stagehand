@@ -30,6 +30,12 @@ const (
 	Deferred Outcome = "deferred"
 )
 
+// Account is the account a pipeline's shell stages run as (spec user).
+type Account struct {
+	Name, Home string
+	UID, GID   uint32
+}
+
 // Job is one attempt of one stage.
 type Job struct {
 	RunID    int64
@@ -50,6 +56,9 @@ type Job struct {
 	// Env is the complete environment for a shell stage, KEY=VALUE. Nothing
 	// else is inherited.
 	Env []string
+	// User is the account shell stages run as and work files belong to; nil
+	// is the runner's own.
+	User *Account
 
 	// Track durably records something the attempt starts outside the runner:
 	// before starting it when it can be named in advance (a sandbox job id),

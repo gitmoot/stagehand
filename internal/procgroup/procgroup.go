@@ -59,7 +59,10 @@ func Exec(sh, bin string, args ...string) *exec.Cmd {
 
 // Start starts cmd (built by Shell or Exec) in a new process group, held at
 // the gate. cmd.Env nil is replaced with an empty environment: nothing is
-// inherited by accident.
+// inherited by accident. With a credential in cmd.SysProcAttr the child gets
+// its own session too: a terminal the runner was started from would let the
+// other account type into the runner's shell. A session leader leads its
+// process group as well, so the group is signalled the same way.
 func Start(cmd *exec.Cmd) (*Proc, error) {
 	r, w, err := os.Pipe()
 	if err != nil {
@@ -69,7 +72,11 @@ func Start(cmd *exec.Cmd) (*Proc, error) {
 		cmd.Env = []string{}
 	}
 	cmd.ExtraFiles = []*os.File{r} // fd 3
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if cmd.SysProcAttr != nil && cmd.SysProcAttr.Credential != nil {
+		cmd.SysProcAttr.Setsid = true
+	} else {
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	}
 	if err := cmd.Start(); err != nil {
 		r.Close()
 		w.Close()

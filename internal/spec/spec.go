@@ -76,10 +76,12 @@ type Spec struct {
 	MaxRunning int `yaml:"max_running,omitempty"`
 	// MaxRunsPerDay is how many runs may start per UTC day, resumes
 	// included. nil: no ceiling. See DayLimit.
-	MaxRunsPerDay *int              `yaml:"max_runs_per_day,omitempty"`
-	EnvFile       string            `yaml:"env_file,omitempty"`
-	Env           map[string]string `yaml:"env,omitempty"`
-	Stages        []Stage           `yaml:"stages"`
+	MaxRunsPerDay *int `yaml:"max_runs_per_day,omitempty"`
+	// User is the account the shell stages run as. Empty: the runner's own.
+	User    string            `yaml:"user,omitempty"`
+	EnvFile string            `yaml:"env_file,omitempty"`
+	Env     map[string]string `yaml:"env,omitempty"`
+	Stages  []Stage           `yaml:"stages"`
 }
 
 // Schedule fires a run every Interval. Jitter adds a random [0, jitter) delay
@@ -226,13 +228,14 @@ func Load(raw []byte) (Spec, error) {
 	return s, nil
 }
 
-// refuseBlankLimits rejects a tools, max_calls or max_runs_per_day key
+// refuseBlankLimits rejects a tools, max_calls, max_runs_per_day or user key
 // without a value. Decoded into a Spec it looks like a missing key, which
-// would grant the default tools, or any number of calls or runs, where the
-// author meant to set a limit.
+// would grant the default tools, any number of calls or runs, or the runner's
+// own rights, where the author meant to set a limit.
 func refuseBlankLimits(raw []byte) error {
 	var doc struct {
 		MaxRunsPerDay yaml.Node `yaml:"max_runs_per_day"`
+		User          yaml.Node `yaml:"user"`
 		Stages        []struct {
 			ID       string    `yaml:"id"`
 			Tools    yaml.Node `yaml:"tools"`
@@ -245,6 +248,9 @@ func refuseBlankLimits(raw []byte) error {
 	blank := func(n yaml.Node) bool { return !n.IsZero() && n.ShortTag() == "!!null" }
 	if blank(doc.MaxRunsPerDay) {
 		return errors.New("max_runs_per_day has no value; give a number, or leave max_runs_per_day out for no ceiling")
+	}
+	if user := ""; !doc.User.IsZero() && (doc.User.Decode(&user) != nil || user == "") {
+		return errors.New("user has no value; name an account, or leave user out to run the stages as the runner")
 	}
 	for _, st := range doc.Stages {
 		if blank(st.Tools) {
