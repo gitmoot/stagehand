@@ -269,3 +269,28 @@ func TestSkipListDecodesOnlyAListOfStrings72(t *testing.T) {
 		t.Fatalf("absent skip: %q err=%v, want nil", absent.Skip, err)
 	}
 }
+
+// The runner reads the result file with its own rights, so a stage that runs
+// as another account must not be able to point it at a file of the host, or
+// block the runner with a pipe (#135).
+func TestResultMustBeARegularFile(t *testing.T) {
+	outside := filepath.Join(t.TempDir(), "outside.json")
+	if err := os.WriteFile(outside, []byte(`{"summary":"from outside"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, cmd := range map[string]string{
+		"symlink": `ln -s ` + outside + ` "$STAGEHAND_RESULT"`,
+		"pipe":    `mkfifo "$STAGEHAND_RESULT"`,
+	} {
+		done := make(chan stage.Result, 1)
+		go func() { done <- Executor{}.Execute(context.Background(), job(t, cmd)) }()
+		select {
+		case res := <-done:
+			if res.Outcome != stage.Failed || !strings.Contains(res.Summary, "regular file") {
+				t.Errorf("%s: %s (%s); want it refused", name, res.Outcome, res.Summary)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s: the runner hangs on the result file", name)
+		}
+	}
+}

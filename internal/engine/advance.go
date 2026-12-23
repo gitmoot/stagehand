@@ -613,6 +613,16 @@ func (e *Engine) start(ctx context.Context, run store.Run, sp spec.Spec, stg spe
 			return fail("create run directory: " + err.Error())
 		}
 	}
+	var acct *stage.Account
+	if sp.User != "" {
+		var err error
+		if acct, err = lookupAccount(sp.User); err != nil {
+			return fail(err.Error())
+		}
+		if err := e.admit(acct, runDir, workDir, filepath.Dir(resultPath)); err != nil {
+			return fail("hand the run directory to " + acct.Name + ": " + err.Error())
+		}
+	}
 	ex := e.Executors[stg.Kind()]
 	if ex == nil {
 		return fail(fmt.Sprintf("no %s executor is configured on this runner", stg.Kind()))
@@ -630,15 +640,20 @@ func (e *Engine) start(ctx context.Context, run store.Run, sp spec.Spec, stg spe
 				return fail("the event's payload was deleted; this run cannot continue")
 			}
 			ev = &got
+			if acct != nil {
+				if ev.PayloadPath, err = admitEvent(acct, ev.PayloadPath, runDir); err != nil {
+					return fail("hand the event to " + acct.Name + ": " + err.Error())
+				}
+			}
 		}
-		if env, err = e.stageEnv(run, ev, sp, stg, st.Attempts, workDir, resultPath); err != nil {
+		if env, err = e.stageEnv(run, ev, sp, stg, st.Attempts, workDir, resultPath, acct); err != nil {
 			return fail(err.Error())
 		}
 	}
 	var tracked []string // guarded by e.mu
 	job := stage.Job{
 		RunID: run.ID, Pipeline: run.Pipeline, Stage: stg, Attempt: st.Attempts,
-		WorkDir: workDir, LogPath: logPath, ResultPath: resultPath, SourceDir: run.SourceDir, Env: env,
+		WorkDir: workDir, LogPath: logPath, ResultPath: resultPath, SourceDir: run.SourceDir, Env: env, User: acct,
 		Track: func(resource string) error {
 			e.mu.Lock()
 			e.liveResources[resource] = true
@@ -754,10 +769,11 @@ func firstLine(s string) string {
 	return line
 }
 
-// stageEnv builds a shell stage's complete environment: BaseEnv, the
+// stageEnv builds a shell stage's complete environment: BaseEnv, with the
+// home and name of the pipeline's own account if it has one, the
 // STAGEHAND_* variables, then each env_keys entry from env_file (preferred) or
 // the spec's env defaults. A listed key found in neither is an error.
-func (e *Engine) stageEnv(run store.Run, ev *store.Event, sp spec.Spec, stg spec.Stage, attempt int, workDir, resultPath string) ([]string, error) {
+func (e *Engine) stageEnv(run store.Run, ev *store.Event, sp spec.Spec, stg spec.Stage, attempt int, workDir, resultPath string, acct *stage.Account) ([]string, error) {
 	vars := map[string]string{}
 	var order []string
 	set := func(k, v string) {
@@ -770,6 +786,11 @@ func (e *Engine) stageEnv(run store.Run, ev *store.Event, sp spec.Spec, stg spec
 		if k, v, ok := strings.Cut(kv, "="); ok {
 			set(k, v)
 		}
+	}
+	if acct != nil {
+		set("HOME", acct.Home)
+		set("USER", acct.Name)
+		set("LOGNAME", acct.Name)
 	}
 	set("STAGEHAND_PIPELINE", run.Pipeline)
 	set("STAGEHAND_RUN_ID", fmt.Sprint(run.ID))

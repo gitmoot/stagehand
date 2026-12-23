@@ -83,12 +83,23 @@ func (e Executor) Execute(ctx context.Context, job stage.Job) stage.Result {
 	cmd.Stdin = nil // /dev/null
 	cmd.Stdout = logf
 	cmd.Stderr = logf
+	startErr := "start"
+	if u := job.User; u != nil {
+		// No Groups: the stage also drops every group the runner has.
+		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: u.UID, Gid: u.GID}}
+		startErr = fmt.Sprintf("start as %s in %s", u.Name, dir)
+		// So that a command can open /dev/stdout and /dev/stderr. The
+		// directory of the logs stays closed to the account.
+		if err := logf.Chown(int(u.UID), int(u.GID)); err != nil {
+			return stage.Result{Outcome: stage.Failed, Summary: "open log: " + err.Error()}
+		}
+	}
 	// The stage's own process group, held at the gate until it is recorded,
 	// so a crash at any point leaves either nothing running or a recorded
 	// group recovery can kill.
 	p, err := procgroup.Start(cmd)
 	if err != nil {
-		return stage.Result{Outcome: stage.Failed, Summary: "start: " + err.Error()}
+		return stage.Result{Outcome: stage.Failed, Summary: startErr + ": " + err.Error()}
 	}
 	resource := ProcessResource(p.PGID)
 	if err := procgroup.Record(ctx, job.Track, resource); err != nil {
@@ -184,7 +195,7 @@ func readResult(path string) (*ResultFile, error) {
 	if path == "" {
 		return nil, nil
 	}
-	raw, err := os.ReadFile(path)
+	raw, err := stage.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}

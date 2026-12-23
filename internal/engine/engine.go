@@ -175,6 +175,11 @@ func (e *Engine) AddPipeline(ctx context.Context, raw []byte, sourceDir string, 
 	if err != nil {
 		return store.Pipeline{}, err
 	}
+	if sp.User != "" {
+		if _, err := lookupAccount(sp.User); err != nil {
+			return store.Pipeline{}, err
+		}
+	}
 	now := e.now()
 	existing, err := e.Store.GetPipeline(ctx, sp.Name)
 	switch {

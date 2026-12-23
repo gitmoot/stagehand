@@ -59,6 +59,7 @@ stages:
 | `max_runs_per_day` | How many runs may start per UTC day, at least 1. Left out: no ceiling (see "Runs per day" under [How a run works](#how-a-run-works)) |
 | `env_file` | Absolute path to a `KEY=VALUE` file of secrets. It must be private (mode `0600`) |
 | `env` | Non-secret default values |
+| `user` | The account the shell stages run as (see [Stages under their own account](#stages-under-their-own-account)). Left out: the runner's own, usually root |
 | `stages` | The stages |
 
 ### Stage keys
@@ -92,6 +93,27 @@ Agent stages take no `cwd` or `env_keys`: the agent receives no environment and 
 
 Unknown keys are errors, so a typo fails when you add the pipeline instead of being silently
 ignored.
+
+### Stages under their own account
+
+With `user: some-account`, the pipeline's shell stages run with that account's uid and group and with
+no other groups. They get its `HOME`, `USER` and `LOGNAME`. The account must exist, must not be root,
+and the runner must run as root; otherwise `add` refuses the pipeline.
+
+- **What it may use of stagehand's files:** this run's work folder and result files, which belong to
+  it, and the event file, which it can only read. Other runs, waiting events, the logs and the
+  database stay closed to it. `STAGEHAND_EVENT_FILE` is then a second name of the payload, in the
+  run's own folder.
+- **What it may use on the rest of the host:** whatever the host gives that account. stagehand does not
+  hide files every account can read, block the network, or limit CPU and disk. Give the account rights
+  to `cwd`, to the programs it starts, and to every other file it needs.
+- **Secrets:** the runner reads `env_file` with its own rights and passes on only the `env_keys` of
+  the stage.
+- **The home folder:** the first run with a `user` makes the home and its `runs/` folder passable
+  (`0711`, not listable) and closes everything else in the home to other accounts, on every stage
+  start. Keep nothing there that other accounts need.
+- Give each such pipeline its own account. Two pipelines with the same one can read each other's runs.
+- Agent stages are not affected; the files they write belong to the account.
 
 ### Agent stages
 
@@ -287,7 +309,7 @@ Unit files and an example config are in [`deploy/`](deploy/).
   - To stop the run without failing it, a stage can write
     `{"decision":"blocked","summary":"…","needs":["…"]}` to `$STAGEHAND_RESULT`. The file takes
     only `decision` (`succeeded`, `blocked` or `failed`), `summary`, `needs` and `skip`; any other
-    key fails the stage.
+    key fails the stage. It must be a regular file, not a symlink.
   - **Skipping later stages:** a succeeding stage can write `{"skip":["brief-2","look-3"]}` to say
     those stages are not needed.
     - A skipped stage still waits for its own `needs`. Once they succeed it is recorded
