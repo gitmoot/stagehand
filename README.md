@@ -82,7 +82,7 @@ Agent stage keys (`agent: omp`):
 | `prompt` or `prompt_file` | The instructions. `prompt_file` is resolved relative to the spec's directory |
 | `inputs` | Files from `$STAGEHAND_WORK` copied into the agent's working directory |
 | `output` | Required. File in `$STAGEHAND_WORK` that the **runner** writes from the agent's final answer, which must be JSON |
-| `tools` | Read-only omp tools: `read`, `web_search`, `grep`, `glob`. Default: `read, web_search` |
+| `tools` | Read-only omp tools: `read`, `web_search`, `grep`, `glob`. Left out: `read, web_search`. An empty list (`tools: []`): no tools at all, so the agent sees only its prompt, and the stage takes no `inputs`. `tools:` without a value is an error |
 | `max_cost` | Required. Usage cap per attempt, in omp's list-price units (USD for API pricing) |
 | `timeout` | Required for agent stages |
 
@@ -96,10 +96,11 @@ ignored.
 An agent stage runs omp headless:
 
 ```
-omp -p --mode=json --no-session --no-skills --no-rules --no-extensions --no-lsp --no-pty --tools=<tools> …
+omp -p --mode=json --no-session --no-skills --no-rules --no-extensions --no-lsp --no-pty --no-tools --tools=<tools> …
 ```
 
-- **The agent writes nothing.** It has only read-only tools. The runner takes its final
+- **The agent writes nothing.** It has only the read-only tools the stage lists: `--no-tools`
+  switches off everything omp would add by itself. The runner takes its final
   message, accepts either pure JSON or a single fenced block, and writes that as `output`. An
   answer that is not valid JSON fails the stage, and nothing is written. A leftover output from
   an earlier attempt is deleted before the stage starts.

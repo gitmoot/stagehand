@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -222,6 +223,34 @@ func TestExtractJSON(t *testing.T) {
 		if got, err := ExtractJSON(in); err == nil {
 			t.Errorf("ExtractJSON(%q) = %q, want error", in, got)
 		}
+	}
+}
+
+func TestArgsGrantExactlyTheStagesTools(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		tools []string
+		want  []string
+	}{
+		{"left out: the default", nil, []string{"--no-tools", "--tools=read,web_search"}},
+		{"empty list: none", []string{}, []string{"--no-tools"}},
+		{"listed", []string{"grep"}, []string{"--no-tools", "--tools=grep"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			args, err := Args(spec.Stage{Agent: "omp", Tools: c.tools}, 0, "do it")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, a := range args {
+				if a == "--no-tools" || strings.HasPrefix(a, "--tools") {
+					got = append(got, a)
+				}
+			}
+			if !slices.Equal(got, c.want) {
+				t.Errorf("tool flags %q, want %q", got, c.want)
+			}
+		})
 	}
 }
 
