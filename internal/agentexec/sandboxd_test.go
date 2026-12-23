@@ -603,6 +603,17 @@ func TestSandboxdNotAnsweringDefersTheAttempt(t *testing.T) {
 			be.Client = &sandboxd.Client{BaseURL: srv.URL, APIKey: "key"}
 			return func() { up.Store(true) }
 		}},
+		{"tunnel stays silent", func(be *Sandboxd, _ http.Handler) func() {
+			live := be.Client
+			ln, err := net.Listen("tcp", "127.0.0.1:0") // the kernel accepts, nobody answers
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { ln.Close() })
+			be.Client = &sandboxd.Client{BaseURL: "http://" + ln.Addr().String(), APIKey: "key"}
+			be.PingWindow = 50 * time.Millisecond
+			return func() { be.Client, be.PingWindow = live, 0 }
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, be, _ := newFake(t)

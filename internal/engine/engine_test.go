@@ -1220,3 +1220,52 @@ func TestAStoredSkipListCannotSkipAnUnrelatedStage77(t *testing.T) {
 		t.Errorf("run %s at %q (%s), want failed at sel with the list refused", d.State, d.HaltStage, d.HaltReason)
 	}
 }
+
+// While a holder finishes its stages for a waiting serve, that serve cannot
+// sweep yet, so the holder still does (#110).
+func TestYieldingHolderStillSweeps110(t *testing.T) {
+	h := newHarness(t, map[string][]string{"a": {"ok"}, "b": {"ok-later"}})
+	h.ex.keepResource, h.ex.cleanupFails = true, 1
+	h.add("name: p\nstages:\n  - {id: a, cmd: x}\n", false)
+	h.runToEnd(h.start("p"))
+	if got := pendingResources(t, h); !slices.Equal(got, []string{"fake:a"}) {
+		t.Fatalf("pending %v, want [fake:a]", got)
+	}
+	h.ex.keepResource = false
+	h.ex.started, h.ex.release = make(chan string, 1), make(chan struct{})
+	h.add("name: q\nstages:\n  - {id: b, cmd: x}\n", false)
+	id := h.start("q")
+	start, late := h.now, atomic.Bool{}
+	h.eng.Now = func() time.Time {
+		if late.Load() {
+			return start.Add(CleanupInterval)
+		}
+		return start
+	}
+	errc := make(chan error, 1)
+	go func() {
+		errc <- h.eng.Loop(context.Background(), LoopOptions{Only: map[int64]bool{id: true}, UntilIdle: true, Yield: late.Load})
+	}()
+	<-h.ex.started
+	late.Store(true)
+	for deadline := time.Now().Add(10 * time.Second); slices.Contains(pendingResources(t, h), "fake:a"); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Error("nothing was swept while the holder yields")
+			break
+		}
+	}
+	close(h.ex.release)
+	if err := <-errc; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A due time that has passed wakes Loop once. Kept, it would make Loop spin
+// (#106).
+func TestAPassedDueTimeWakesLoopOnce106(t *testing.T) {
+	h := newHarness(t, nil)
+	h.eng.noteDue(h.now.Add(-time.Second))
+	if first, next := h.eng.sleepFor(time.Minute), h.eng.sleepFor(time.Minute); first != 0 || next != time.Minute {
+		t.Errorf("sleeps %s, then %s; want 0s, then 1m0s", first, next)
+	}
+}

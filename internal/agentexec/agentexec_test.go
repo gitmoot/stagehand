@@ -313,3 +313,32 @@ func TestMissingInputFails(t *testing.T) {
 		t.Fatalf("%+v", res)
 	}
 }
+
+// A prompt folder updated from a repository could hold a link to any file of
+// the host, whose text would then go to the model (#116).
+func TestPromptFileMustNotBeALink116(t *testing.T) {
+	outside := filepath.Join(t.TempDir(), "secret")
+	if err := os.WriteFile(outside, []byte("host secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, link := range []bool{false, true} {
+		job := newJob(t, 1)
+		job.SourceDir = t.TempDir()
+		job.Stage.Prompt, job.Stage.PromptFile = "", "prompt.md"
+		path := filepath.Join(job.SourceDir, "prompt.md")
+		var err error
+		if link {
+			err = os.Symlink(outside, path)
+		} else {
+			err = os.WriteFile(path, []byte("the instructions"), 0o600)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		be := &fakeBackend{lines: []string{msg(`{"ok":true}`, 0.1), end}}
+		res := Executor{Backend: be}.Execute(context.Background(), job)
+		if ok := res.Outcome == stage.Succeeded; ok == link {
+			t.Errorf("link %v: %s (%s)", link, res.Outcome, res.Summary)
+		}
+	}
+}

@@ -522,7 +522,16 @@ func (e *Engine) Loop(ctx context.Context, opts LoopOptions) error {
 	if poll <= 0 {
 		poll = DefaultPoll
 	}
-	lastSweep := time.Now()
+	lastSweep := e.now()
+	sweep := func() {
+		if serr := e.SweepCleanups(ctx); serr != nil && ctx.Err() == nil {
+			e.Log.Error("cleanup sweep", "err", serr)
+		}
+		if rerr := e.applyRetention(ctx); rerr != nil && ctx.Err() == nil {
+			e.Log.Error("retention", "err", rerr)
+		}
+		lastSweep = e.now()
+	}
 	for {
 		// A caller's goal already met (e.g. its run settled while another
 		// process held the lock) ends the loop before it dispatches work.
@@ -534,6 +543,10 @@ func (e *Engine) Loop(ctx context.Context, opts LoopOptions) error {
 			e.foldFinished(ctx, opts, d)
 			if e.inflightCount() == 0 {
 				return nil
+			}
+			// The next executor cannot sweep before it has the lock.
+			if e.now().Sub(lastSweep) >= CleanupInterval {
+				sweep()
 			}
 			select {
 			case <-ctx.Done():
@@ -589,14 +602,8 @@ func (e *Engine) Loop(ctx context.Context, opts LoopOptions) error {
 				busy = true
 			}
 		}
-		if time.Since(lastSweep) >= CleanupInterval || (opts.UntilIdle && !busy) {
-			if serr := e.SweepCleanups(ctx); serr != nil && ctx.Err() == nil {
-				e.Log.Error("cleanup sweep", "err", serr)
-			}
-			if rerr := e.applyRetention(ctx); rerr != nil && ctx.Err() == nil {
-				e.Log.Error("retention", "err", rerr)
-			}
-			lastSweep = time.Now()
+		if e.now().Sub(lastSweep) >= CleanupInterval || (opts.UntilIdle && !busy) {
+			sweep()
 		}
 		if err == nil && e.goalMet(ctx, opts, d) {
 			e.foldFinished(ctx, opts, d)

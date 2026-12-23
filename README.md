@@ -80,7 +80,7 @@ Agent stage keys (`agent: omp`):
 |---|---|
 | `agent` | `omp` |
 | `model`, `effort` | omp `--model` and `--thinking` (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `auto`) |
-| `prompt` or `prompt_file` | The instructions. `prompt_file` is resolved relative to the spec's directory |
+| `prompt` or `prompt_file` | The instructions. `prompt_file` is resolved relative to the spec's directory and must be a regular file, not a symlink |
 | `inputs` | Files from `$STAGEHAND_WORK` copied into the agent's working directory. A stage with neither `read` nor `grep` gets their text in its prompt instead (see [Agent stages](#agent-stages)) |
 | `output` | Required. File in `$STAGEHAND_WORK` that the **runner** writes from the agent's final answer, which must be JSON |
 | `tools` | Read-only omp tools: `read`, `web_search`, `grep`, `glob`. Left out: `read, web_search`. An empty list (`tools: []`): no tools at all, so the agent sees only its prompt. `tools:` without a value is an error |
@@ -675,6 +675,8 @@ WantedBy=multi-user.target
 3. Put the new binary next to the old one, then `mv` it over `/usr/local/bin/stagehand`. Renaming
    on the same filesystem is atomic and avoids "text file busy".
 4. `systemctl start stagehand`, then check `stagehand version` and `GET /status`.
+   A newer version can refuse a stored spec that an older one accepted. That pipeline has an `error`
+   in the status and a warning in the log, and does not run until it is added again.
 
 To roll back, do the same with the previous binary. The database only gets new migrations: an older
 binary refuses a newer schema rather than misreading it (`database schema version N is newer than

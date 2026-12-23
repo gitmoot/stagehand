@@ -277,7 +277,7 @@ func buildPrompt(job stage.Job, files map[string][]byte) (string, error) {
 		if !filepath.IsAbs(path) {
 			path = filepath.Join(job.SourceDir, path)
 		}
-		raw, err := os.ReadFile(path)
+		raw, err := readInput(path)
 		if err != nil {
 			return "", fmt.Errorf("prompt_file: %v", err)
 		}
@@ -336,14 +336,14 @@ func inlineInput(b *strings.Builder, name string, raw []byte) error {
 	return nil
 }
 
-// readInput reads one input file. Only a regular file will do: the runner
+// readInput reads an input or a prompt file. Only a regular file will do: the runner
 // reads it with its own rights, usually root's, and hands it to the model, so
 // a symlink an earlier stage copied from outside (a repository, an archive)
 // could otherwise send any file of the host. A pipe would block the runner.
 func readInput(path string) ([]byte, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if errors.Is(err, syscall.ELOOP) {
-		return nil, errors.New("is a symlink; an input must be a regular file")
+		return nil, errors.New("is a symlink; it must be a regular file")
 	}
 	if err != nil {
 		return nil, err

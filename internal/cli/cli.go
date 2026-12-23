@@ -826,6 +826,15 @@ func (a *app) serve(ctx context.Context, args []string) error {
 	}
 	a.engine.Poll = *poll
 	a.log.Info("serving", "home", a.home, "version", buildinfo.String())
+	pipelines, err := a.store.ListPipelines(ctx)
+	if err != nil {
+		return err
+	}
+	for _, p := range pipelines {
+		if _, err := spec.Load(p.SpecYAML); err != nil && p.Enabled {
+			a.log.Warn("this pipeline does not run: its stored spec does not load in this version; add it again", "pipeline", p.Name, "err", err)
+		}
+	}
 	if a.gw != nil {
 		if risk := a.gw.PortRisk(); risk != "" {
 			a.log.Warn("run gateway: agent stages may fail to start", "reason", risk)

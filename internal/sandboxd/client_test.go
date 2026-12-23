@@ -135,3 +135,16 @@ func TestExecAttachedDoesNotRerunAStartedCommand104(t *testing.T) {
 		t.Errorf("%d requests, out %q; want the one start only", len(s.arrived), out)
 	}
 }
+
+// sandboxd forgets a command's output after Retention, so a window that long
+// is no use (#107).
+func TestAttachWindowStaysBelowRetention107(t *testing.T) {
+	for in, want := range map[time.Duration]time.Duration{
+		0: DefaultAttachWindow, time.Minute: time.Minute, Retention - 1: Retention - 1,
+		Retention: DefaultAttachWindow, 2 * Retention: DefaultAttachWindow,
+	} {
+		if got := (Attach{Window: in}).window(); got != want {
+			t.Errorf("window %s: %s, want %s", in, got, want)
+		}
+	}
+}
