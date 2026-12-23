@@ -266,7 +266,7 @@ func open(ctx context.Context, home, configPath string, stderr io.Writer) (*app,
 
 func (a *app) close() { _ = a.store.Close() }
 
-func (a *app) lockPath() string { return filepath.Join(a.home, "stagehand.lock") }
+func (a *app) lockPath() string { return homelock.Path(a.home) }
 
 // serveClaimed is the Yield of every command that runs stages itself.
 func (a *app) serveClaimed() bool { return homelock.ServeClaimed(a.lockPath()) }
