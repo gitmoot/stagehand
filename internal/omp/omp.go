@@ -111,6 +111,7 @@ type Stream struct {
 	inputTokens  int64
 	outputTokens int64
 	messages     int
+	accounted    int
 
 	finalText    string
 	finalStop    string
@@ -167,7 +168,11 @@ func (s *Stream) Feed(line []byte) {
 			}
 		}
 		parts := decodeParts(m.Content)
-		if err := assistantError(m); err != nil {
+		err := assistantError(m)
+		if u := m.Usage; err == nil && u != nil && u.Input+u.Output+u.CacheRead+u.CacheWrite > 0 {
+			s.accounted++
+		}
+		if err != nil {
 			if s.firstErr == nil {
 				s.firstErr = err
 			}
@@ -220,6 +225,9 @@ func (s *Stream) Tokens() (input, output int64) { return s.inputTokens, s.output
 
 // Messages is the number of assistant messages seen.
 func (s *Stream) Messages() int { return s.messages }
+
+// Accounted is the number of complete answers that stated their usage.
+func (s *Stream) Accounted() int { return s.accounted }
 
 // UsageLimit reports whether the run failed on a provider usage limit, and
 // how long the provider asked to wait: the failure that ended the run is a

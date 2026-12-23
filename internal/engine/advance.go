@@ -675,6 +675,10 @@ func (e *Engine) start(ctx context.Context, run store.Run, sp spec.Spec, stg spe
 		a.ExitCode = res.ExitCode
 		a.Cost, a.InputTokens, a.OutputTokens = res.Cost, res.InputTokens, res.OutputTokens
 		a.Summary = res.Summary
+		if res.Usage != nil {
+			raw, _ := json.Marshal(res.Usage)
+			a.UsageJSON = string(raw)
+		}
 		switch {
 		case errors.Is(cause, errCancelled):
 			a.State, a.Summary = store.AttemptCancelled, errCancelled.Error()

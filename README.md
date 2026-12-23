@@ -112,6 +112,16 @@ omp -p --mode=json --no-session --no-skills --no-rules --no-extensions --no-lsp 
 - **Usage cap:** the runner adds up `usage.cost.total` from every assistant message and stops
   omp as soon as the total passes `max_cost`. The stage then fails with `over budget`, and the
   cost so far is recorded. The cap can be overshot by up to the cost of one model call.
+- **Usage record:** `show <run-id> --json` has a `usage` object on every agent attempt, next to its
+  cost and tokens. It is kept when an event run's files are deleted.
+  - `complete`: every model call either failed or is in the attempt's cost and tokens. When it is
+    `false`, those may be too low, for example because a call was cut off or omp stated no usage.
+  - `model_calls`: how many calls the run gateway forwarded; `null` with the `local` executor, which
+    does not count them.
+  - `models`: the models omp's auth-gateway says it called. It is empty when nothing says so. A
+    provider that answers with another model than it was asked for does not show here, because the
+    auth-gateway does not pass that on.
+  - An attempt during which the runner crashed has no `usage`: nothing is known.
 - **Call cap:** `retry` counts omp runs, not model calls: omp retries a failing call by itself, up to
   about 13 times a minute (omp 19.8.7), until the stage's `timeout`. With `max_calls`, the run
   gateway forwards that many calls, retries included, and refuses the next one. The stage then

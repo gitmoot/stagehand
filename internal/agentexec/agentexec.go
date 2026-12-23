@@ -48,6 +48,16 @@ type Request struct {
 	// OverCalls.
 	MaxCalls  int
 	OverCalls func()
+	// Calls, called before Run returns, tells what the backend saw of the
+	// run's model calls. A backend that sees none never calls it.
+	Calls func(Calls)
+}
+
+// Calls is what a backend saw of one run's model calls.
+type Calls struct {
+	Forwarded int64
+	Failed    int64    // of those, answered with an error status
+	Models    []string // the models called, as the model service names them
 }
 
 // Backend runs omp somewhere and streams its stdout, line by line, to
@@ -105,7 +115,7 @@ func (x Executor) Execute(ctx context.Context, job stage.Job) stage.Result {
 	fail := func(format string, args ...any) stage.Result {
 		msg := fmt.Sprintf(format, args...)
 		fmt.Fprintln(logf, "stagehand:", msg)
-		return stage.Result{Outcome: stage.Failed, Summary: msg}
+		return stage.Result{Outcome: stage.Failed, Summary: msg, Usage: &stage.Usage{Complete: true, ModelCalls: new(int64), Models: []string{}}}
 	}
 
 	prompt, err := buildPrompt(job)
@@ -153,7 +163,10 @@ func (x Executor) Execute(ctx context.Context, job stage.Job) stage.Result {
 		}
 	}
 	maxCalls := st.CallLimit()
+	used := &stage.Usage{Models: []string{}}
+	var calls Calls
 	exitCode, runErr := x.Backend.Run(runCtx, Request{
+		Calls: func(c Calls) { calls, used.ModelCalls, used.Models = c, &c.Forwarded, append(used.Models, c.Models...) },
 		Files: files, Args: args, Model: st.Model, Track: job.Track, Release: job.Release, Stderr: logf,
 		Pipeline: job.Pipeline, RunID: job.RunID,
 		MaxCalls: maxCalls, OverCalls: func() { cancel(errOverCalls{limit: maxCalls}) },
@@ -163,7 +176,10 @@ func (x Executor) Execute(ctx context.Context, job stage.Job) stage.Result {
 	defer mu.Unlock()
 	_ = streamLog.Flush()
 	in, out := stream.Tokens()
-	res := stage.Result{Cost: stream.Cost(), InputTokens: in, OutputTokens: out}
+	// A failed call used nothing. Any other call without an answer that
+	// states its usage (cut off, or made by a tool) makes the totals too low.
+	used.Complete = used.ModelCalls != nil && calls.Forwarded-calls.Failed == int64(stream.Accounted())
+	res := stage.Result{Cost: stream.Cost(), InputTokens: in, OutputTokens: out, Usage: used}
 	if runErr == nil {
 		res.ExitCode = &exitCode
 	}

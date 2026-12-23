@@ -149,6 +149,11 @@ func (s Sandboxd) Run(ctx context.Context, req Request, onLine func([]byte)) (in
 		return 0, err
 	}
 	defer gw.Close()
+	if req.Calls != nil {
+		defer func() {
+			req.Calls(Calls{Forwarded: gw.Requests(), Failed: gw.Failed(), Models: gw.Models()})
+		}()
+	}
 
 	// While its host reboots, sandboxd refuses nothing: it does not answer. A
 	// create that got no answer may have started a VM, so ask first, with a
