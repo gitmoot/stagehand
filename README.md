@@ -111,9 +111,11 @@ omp -p --mode=json --no-session --no-skills --no-rules --no-extensions --no-lsp 
   and says that it is data.
   - The files must be UTF-8 text without NUL bytes, and the whole prompt at most 96 KiB. Otherwise
     the stage fails without a model call.
-  - Every `@` in the text is written as `\u0040`, because omp itself opens each `@path` it finds in
-    a prompt, tools or not. The agent is told so, and in its JSON answer the escape is an `@` again.
-    Your own `prompt` is not changed, so leave `@path` out of it.
+  - Every `@` in the text is written as `\u0040` and every `^` as `\u005e`, because omp acts on some
+    text in a prompt itself, tools or not: it opens each `@path`, and `^provider/model` names a
+    model. The agent is told so, and in its JSON answer the escapes are `@` and `^` again. For such
+    a stage omp's keywords (`ultrathink` and the like) are switched off.
+  - Your own `prompt` is not changed, so leave `@path` out of it.
 - **Success is read from omp's event stream, not its exit code.** omp exits 0 even when a turn
   fails. A failed turn, a retry omp gave up on, a cut-off answer or a stream with no final
   `agent_end` all fail the stage.
@@ -426,7 +428,7 @@ stages:
   schedule or the oldest queued event. A schedule that is due again every time a run ends cannot
   starve events, and a stream of events cannot starve the schedule.
 
-**What a stage sees.** The payload is passed **only as a file**. stagehand never puts event content
+**What a stage sees.** Shell stages get the payload **only as a file**. stagehand never puts event content
 into a shell command or an environment value. Shell stages get:
 
 | Variable | Value |
@@ -437,7 +439,7 @@ into a shell command or an environment value. Shell stages get:
 | `STAGEHAND_EVENT_CONTENT_TYPE` | the sender's media type, if it was well formed |
 
 Agent stages see the payload only if a shell stage copies it into `$STAGEHAND_WORK` and lists it in
-`inputs`.
+`inputs`. A stage without `read` or `grep` then gets its text in the prompt.
 
 **Idempotency.** Send an event id. The same id for the same pipeline always gives one event and one
 run, so a webhook that retries cannot start duplicates. Without an id, every trigger is a new
