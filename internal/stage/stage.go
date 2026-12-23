@@ -87,8 +87,9 @@ type Result struct {
 // Usage describes an attempt's model calls (#121). It is stored and shown as
 // this JSON.
 type Usage struct {
-	// Complete: every forwarded call either failed or is in the attempt's
-	// cost and tokens. Otherwise those may be too low.
+	// Complete: every forwarded call either was refused or is in the
+	// attempt's cost and tokens. Otherwise those may be too low. Retries
+	// inside omp's auth-gateway are one call here.
 	Complete bool `json:"complete"`
 	// ModelCalls is how many calls were forwarded, nil if nothing counted.
 	ModelCalls *int64 `json:"model_calls"`

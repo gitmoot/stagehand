@@ -128,16 +128,18 @@ func (a *app) drainEvent(ctx context.Context, pipeline string, id int64) (int64,
 		} else if held := (*homelock.HeldError)(nil); !errors.As(err, &held) {
 			return 0, err
 		}
-		if ev, err := a.store.GetEvent(ctx, id); err != nil {
+		p, err := a.store.GetPipeline(ctx, pipeline)
+		if err != nil {
 			return 0, err
-		} else if ev.State == store.EventQueued {
-			p, err := a.store.GetPipeline(ctx, pipeline)
-			if err != nil {
+		}
+		// The day first, the event after it: a serve may start this very
+		// event in between, as the day's last run.
+		if full, err := a.engine.DayFull(ctx, p); err != nil {
+			return 0, err
+		} else if full {
+			if ev, err := a.store.GetEvent(ctx, id); err != nil {
 				return 0, err
-			}
-			if full, err := a.engine.DayFull(ctx, p); err != nil {
-				return 0, err
-			} else if full {
+			} else if ev.State == store.EventQueued {
 				return 0, errDayFull
 			}
 		}

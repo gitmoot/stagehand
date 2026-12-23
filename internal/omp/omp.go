@@ -169,7 +169,8 @@ func (s *Stream) Feed(line []byte) {
 		}
 		parts := decodeParts(m.Content)
 		err := assistantError(m)
-		if u := m.Usage; err == nil && u != nil && u.Input+u.Output+u.CacheRead+u.CacheWrite > 0 {
+		// omp states a cost of 0 for a model it has no price for.
+		if u := m.Usage; err == nil && u != nil && u.Input+u.Output+u.CacheRead+u.CacheWrite > 0 && u.Cost != nil && u.Cost.Total > 0 {
 			s.accounted++
 		}
 		if err != nil {
@@ -226,7 +227,8 @@ func (s *Stream) Tokens() (input, output int64) { return s.inputTokens, s.output
 // Messages is the number of assistant messages seen.
 func (s *Stream) Messages() int { return s.messages }
 
-// Accounted is the number of complete answers that stated their usage.
+// Accounted is the number of complete answers that stated their tokens and
+// a cost.
 func (s *Stream) Accounted() int { return s.accounted }
 
 // UsageLimit reports whether the run failed on a provider usage limit, and

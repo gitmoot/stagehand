@@ -114,8 +114,12 @@ omp -p --mode=json --no-session --no-skills --no-rules --no-extensions --no-lsp 
   cost so far is recorded. The cap can be overshot by up to the cost of one model call.
 - **Usage record:** `show <run-id> --json` has a `usage` object on every agent attempt, next to its
   cost and tokens. It is kept when an event run's files are deleted.
-  - `complete`: every model call either failed or is in the attempt's cost and tokens. When it is
-    `false`, those may be too low, for example because a call was cut off or omp stated no usage.
+  - `complete`: every call the run gateway forwarded either was refused (a 4xx answer) or is in the
+    attempt's cost and tokens. When it is `false`, those may be too low, for example because a call
+    was cut off or answered with a 5xx, or because omp knows no price for the model.
+    - Not visible here: when a provider's answer breaks off before its first text, omp's auth-gateway
+      asks again by itself and reports only the last answer. What the broken ones used is missing
+      from the totals even when `complete` is `true`.
   - `model_calls`: how many calls the run gateway forwarded; `null` with the `local` executor, which
     does not count them.
   - `models_called`: the models omp's auth-gateway says it called, empty when it does not say. This is

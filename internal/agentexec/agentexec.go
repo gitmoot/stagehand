@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/gitmoot/stagehand/internal/modelgw"
 	"github.com/gitmoot/stagehand/internal/omp"
 	"github.com/gitmoot/stagehand/internal/stage"
 )
@@ -48,16 +49,10 @@ type Request struct {
 	// OverCalls.
 	MaxCalls  int
 	OverCalls func()
-	// Calls, called before Run returns, tells what the backend saw of the
-	// run's model calls. A backend that sees none never calls it.
-	Calls func(Calls)
-}
-
-// Calls is what a backend saw of one run's model calls.
-type Calls struct {
-	Forwarded int64
-	Failed    int64    // of those, answered with an error status
-	Models    []string // the models called, as the model service names them
+	// Calls tells what the backend saw of the run's model calls. A backend
+	// that can count them calls it once in every Run, just before it
+	// returns; one that cannot never calls it.
+	Calls func(modelgw.Calls)
 }
 
 // Backend runs omp somewhere and streams its stdout, line by line, to
@@ -164,9 +159,11 @@ func (x Executor) Execute(ctx context.Context, job stage.Job) stage.Result {
 	}
 	maxCalls := st.CallLimit()
 	used := &stage.Usage{Models: []string{}}
-	var calls Calls
+	var calls modelgw.Calls
 	exitCode, runErr := x.Backend.Run(runCtx, Request{
-		Calls: func(c Calls) { calls, used.ModelCalls, used.Models = c, &c.Forwarded, append(used.Models, c.Models...) },
+		Calls: func(c modelgw.Calls) {
+			calls, used.ModelCalls, used.Models = c, &c.Forwarded, append(used.Models, c.Models...)
+		},
 		Files: files, Args: args, Model: st.Model, Track: job.Track, Release: job.Release, Stderr: logf,
 		Pipeline: job.Pipeline, RunID: job.RunID,
 		MaxCalls: maxCalls, OverCalls: func() { cancel(errOverCalls{limit: maxCalls}) },
@@ -176,9 +173,9 @@ func (x Executor) Execute(ctx context.Context, job stage.Job) stage.Result {
 	defer mu.Unlock()
 	_ = streamLog.Flush()
 	in, out := stream.Tokens()
-	// A failed call used nothing. Any other call without an answer that
+	// A refused call used nothing. Any other call without an answer that
 	// states its usage (cut off, or made by a tool) makes the totals too low.
-	used.Complete = used.ModelCalls != nil && calls.Forwarded-calls.Failed == int64(stream.Accounted())
+	used.Complete = used.ModelCalls != nil && calls.Forwarded-calls.Refused == int64(stream.Accounted())
 	res := stage.Result{Cost: stream.Cost(), InputTokens: in, OutputTokens: out, Usage: used}
 	if runErr == nil {
 		res.ExitCode = &exitCode

@@ -158,9 +158,9 @@ type session struct {
 	ctx    context.Context // cancelled when the session closes
 	cancel context.CancelFunc
 
-	mu     sync.Mutex
-	failed int64
-	models []string
+	mu      sync.Mutex
+	refused int64
+	models  []string
 }
 
 // headerModel is where omp's auth-gateway names the model it called. The
@@ -175,7 +175,11 @@ func (s *session) answered(resp *http.Response) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if resp.StatusCode >= 400 {
-		s.failed++
+		// A 4xx says the call was refused. A 5xx, or a 499 for a caller that
+		// went away, can also end a call the provider had started to answer.
+		if resp.StatusCode < 499 {
+			s.refused++
+		}
 	} else if m := resp.Header.Get(headerModel); m != "" && !slices.Contains(s.models, m) {
 		s.models = append(s.models, m)
 	}
@@ -382,19 +386,18 @@ func (g *Gateway) release() error {
 // Requests is how many model calls this session forwarded.
 func (s *Session) Requests() int64 { return s.s.served.Load() }
 
-// Failed is how many of them upstream answered with an error status.
-func (s *Session) Failed() int64 {
-	s.s.mu.Lock()
-	defer s.s.mu.Unlock()
-	return s.s.failed
+// Calls is what a session saw of its model calls.
+type Calls struct {
+	Forwarded int64
+	Refused   int64    // of those, answered with a 4xx: the call never ran
+	Models    []string // the models called, in order of first use, as omp's auth-gateway names them
 }
 
-// Models names the models omp's auth-gateway called for this session, in
-// order of first use. It is empty when upstream names none.
-func (s *Session) Models() []string {
+// Calls is final once the session is closed.
+func (s *Session) Calls() Calls {
 	s.s.mu.Lock()
 	defer s.s.mu.Unlock()
-	return slices.Clone(s.s.models)
+	return Calls{Forwarded: s.s.served.Load(), Refused: s.s.refused, Models: slices.Clone(s.s.models)}
 }
 
 // Close revokes the token at once, cuts its in-flight requests, and
