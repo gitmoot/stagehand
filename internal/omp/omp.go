@@ -38,7 +38,12 @@ func Args(st spec.Stage, maxTime time.Duration, prompt string) ([]string, error)
 	args := []string{
 		"-p", "--mode=json", "--no-session", "--no-title",
 		"--no-skills", "--no-rules", "--no-extensions", "--no-lsp", "--no-pty",
-		"--tools=" + strings.Join(st.AgentTools(), ","),
+		// Without it omp adds tools of its own to the listed ones
+		// (report_issue and goal in 19.8.7), even to an empty list.
+		"--no-tools",
+	}
+	if tools := st.AgentTools(); len(tools) > 0 {
+		args = append(args, "--tools="+strings.Join(tools, ","))
 	}
 	if st.Model != "" {
 		args = append(args, "--model="+st.Model)

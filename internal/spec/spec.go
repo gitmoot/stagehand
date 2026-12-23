@@ -54,9 +54,9 @@ const (
 	MaxAtYear = 2200
 )
 
-// DefaultAgentTools are the omp tools an agent stage gets when tools is unset:
-// read (local files inside the sandbox and URL fetch) and web search. No tool
-// that writes or executes is ever allowed.
+// DefaultAgentTools are the omp tools an agent stage gets when tools is left
+// out (an empty list grants none): read (local files inside the sandbox and
+// URL fetch) and web search. No tool that writes or executes is ever allowed.
 var DefaultAgentTools = []string{"read", "web_search"}
 
 // AllowedAgentTools are the read-only omp tools a stage may list.
@@ -161,9 +161,10 @@ func (s Stage) TimeoutDuration() time.Duration {
 	return d
 }
 
-// AgentTools is the stage's tool list (DefaultAgentTools when unset).
+// AgentTools is the stage's tool list: DefaultAgentTools when tools is left
+// out, none when it is an empty list.
 func (s Stage) AgentTools() []string {
-	if len(s.Tools) == 0 {
+	if s.Tools == nil {
 		return slices.Clone(DefaultAgentTools)
 	}
 	return slices.Clone(s.Tools)
@@ -178,10 +179,34 @@ func Load(raw []byte) (Spec, error) {
 	if err := dec.Decode(&s); err != nil {
 		return Spec{}, fmt.Errorf("parse spec: %w", err)
 	}
+	if err := refuseBlankTools(raw); err != nil {
+		return Spec{}, err
+	}
 	if err := s.Validate(); err != nil {
 		return Spec{}, err
 	}
 	return s, nil
+}
+
+// refuseBlankTools rejects a tools key without a value. Decoded into a Stage
+// it looks like a missing key, which would grant the default tools to a stage
+// whose author may have meant none.
+func refuseBlankTools(raw []byte) error {
+	var doc struct {
+		Stages []struct {
+			ID    string    `yaml:"id"`
+			Tools yaml.Node `yaml:"tools"`
+		} `yaml:"stages"`
+	}
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return fmt.Errorf("parse spec: %w", err)
+	}
+	for _, st := range doc.Stages {
+		if st.Tools.ShortTag() == "!!null" && !st.Tools.IsZero() {
+			return fmt.Errorf("stage %q: tools has no value; use [] for no tools, or leave tools out for the default (%s)", st.ID, strings.Join(DefaultAgentTools, ", "))
+		}
+	}
+	return nil
 }
 
 // Hash is the hex SHA-256 of the verbatim spec bytes.
@@ -345,7 +370,7 @@ func (st Stage) validate() []error {
 		for key, set := range map[string]bool{
 			"model": st.Model != "", "effort": st.Effort != "", "prompt": st.Prompt != "",
 			"prompt_file": st.PromptFile != "", "inputs": len(st.Inputs) > 0, "output": st.Output != "",
-			"tools": len(st.Tools) > 0, "max_cost": st.MaxCost != 0,
+			"tools": st.Tools != nil, "max_cost": st.MaxCost != 0,
 		} {
 			if set {
 				add("%s is only for agent stages", key)
@@ -399,6 +424,9 @@ func (st Stage) validateAgent() []error {
 		if !slices.Contains(AllowedAgentTools, t) {
 			add("tools: %q is not allowed; agent stages may use only %s", t, strings.Join(AllowedAgentTools, ", "))
 		}
+	}
+	if tools := st.AgentTools(); len(st.Inputs) > 0 && !slices.Contains(tools, "read") && !slices.Contains(tools, "grep") {
+		add("inputs: the agent cannot open them without the read or grep tool")
 	}
 	return errs
 }

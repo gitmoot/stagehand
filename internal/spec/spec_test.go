@@ -1,6 +1,7 @@
 package spec
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -51,6 +52,27 @@ func TestValidSpecLoads(t *testing.T) {
 	}
 }
 
+func TestEmptyToolsListGrantsNone(t *testing.T) {
+	for _, c := range []struct {
+		name, line string
+		want       []string
+	}{
+		{"left out", "", DefaultAgentTools},
+		{"empty list", "    tools: []\n", nil},
+		{"listed", "    tools: [grep]\n", []string{"grep"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s, err := Load([]byte("name: p\nstages:\n  - id: a\n    agent: omp\n    prompt: x\n    output: o.json\n    max_cost: 1\n    timeout: 1m\n" + c.line))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := s.Stages[0].AgentTools(); !slices.Equal(got, c.want) {
+				t.Errorf("tools %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
 func TestInvalidSpecs(t *testing.T) {
 	cases := []struct {
 		name, yaml, want string
@@ -81,6 +103,9 @@ func TestInvalidSpecs(t *testing.T) {
 		{"output path", "name: p\nstages:\n  - {id: a, agent: omp, prompt: x, output: ../o.json, max_cost: 1, timeout: 1m}\n", "plain file name"},
 		{"two prompts", "name: p\nstages:\n  - {id: a, agent: omp, prompt: x, prompt_file: y, output: o.json, max_cost: 1, timeout: 1m}\n", "exactly one"},
 		{"output is an input", "name: p\nstages:\n  - {id: a, agent: omp, prompt: x, inputs: [rows.json], output: rows.json, max_cost: 1, timeout: 1m}\n", "also an input"},
+		{"tools without a value", "name: p\nstages:\n  - id: a\n    agent: omp\n    prompt: x\n    output: o.json\n    max_cost: 1\n    timeout: 1m\n    tools:\n", "tools has no value"},
+		{"inputs without a tool to open them", "name: p\nstages:\n  - {id: a, agent: omp, prompt: x, inputs: [rows.json], output: o.json, max_cost: 1, timeout: 1m, tools: []}\n", "cannot open them"},
+		{"tools on a shell stage", "name: p\nstages:\n  - {id: a, cmd: 'true', tools: []}\n", "tools is only for agent stages"},
 		{"ancient anchor", "name: p\nschedule: {interval: 1h, at: '1700-01-01T00:00:00Z'}\nstages:\n  - {id: a, cmd: x}\n", "between 2000"},
 		{"other agent", "name: p\nstages:\n  - {id: a, agent: codex, prompt: x, output: o.json, max_cost: 1, timeout: 1m}\n", "only \"omp\""},
 	}
