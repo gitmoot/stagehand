@@ -184,12 +184,21 @@ func (s Stage) AgentTools() []string {
 	return slices.Clone(s.Tools)
 }
 
+// FileTool is the tool the agent opens its inputs with, or "" when it has
+// none.
+func (s Stage) FileTool() string {
+	tools := s.AgentTools()
+	for _, t := range []string{"read", "grep"} {
+		if slices.Contains(tools, t) {
+			return t
+		}
+	}
+	return ""
+}
+
 // InlineInputs reports whether the text of the stage's inputs goes into its
 // prompt: the agent has no tool that could open the files (#122).
-func (s Stage) InlineInputs() bool {
-	tools := s.AgentTools()
-	return len(s.Inputs) > 0 && !slices.Contains(tools, "read") && !slices.Contains(tools, "grep")
-}
+func (s Stage) InlineInputs() bool { return len(s.Inputs) > 0 && s.FileTool() == "" }
 
 // CallLimit is MaxCalls, or 0 when it is left out.
 func (s Stage) CallLimit() int {
