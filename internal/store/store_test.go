@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -120,13 +122,13 @@ func checkRunLimit(t *testing.T, s *Store) {
 	if err != nil {
 		t.Fatalf("run in a freed slot: %v", err)
 	}
-	if err := s.ResumeRun(ctx, first, []StageReset{{StageID: "a"}}); !errors.Is(err, ErrActiveRun) {
+	if err := s.ResumeRun(ctx, first, []StageReset{{StageID: "a"}}, time.Now()); !errors.Is(err, ErrActiveRun) {
 		t.Fatalf("resume into a full pipeline: %v; want ErrActiveRun", err)
 	}
 	if err := s.FinishRun(ctx, third, RunCancelled, "", "", base); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ResumeRun(ctx, first, []StageReset{{StageID: "a"}}); err != nil {
+	if err := s.ResumeRun(ctx, first, []StageReset{{StageID: "a"}}, time.Now()); err != nil {
 		t.Fatalf("resume into a freed slot: %v", err)
 	}
 }
@@ -176,7 +178,7 @@ func TestScheduledRunsCoalesceInsideTheAdmissionTransaction(t *testing.T) {
 	if !dueAt().Equal(later) {
 		t.Fatalf("a refused scheduled run moved next due to %v; want %v", dueAt(), later)
 	}
-	if err := s.ResumeRun(ctx, old, []StageReset{{StageID: "a"}}); !errors.Is(err, ErrActiveRun) || strings.Contains(err.Error(), "max_running") {
+	if err := s.ResumeRun(ctx, old, []StageReset{{StageID: "a"}}, time.Now()); !errors.Is(err, ErrActiveRun) || strings.Contains(err.Error(), "max_running") {
 		t.Fatalf("resumed scheduled run beside a running one: %v; want ErrActiveRun naming the scheduled run, not the cap", err)
 	}
 	mr := sr
@@ -350,5 +352,60 @@ func TestSkippedRunIsNotRecordedWhenNextDueFails(t *testing.T) {
 	}
 	if runs, err := s.ListRuns(ctx, "gone", 10); err != nil || len(runs) != 0 {
 		t.Fatalf("runs %+v, %v; want none", runs, err)
+	}
+}
+
+// Concurrent starts, through two handles as two processes have, cannot pass
+// the ceiling; refused ones are not counted; and it survives a reopen.
+func TestDailyCeilingHoldsAcrossConcurrentStartsAndRestarts120(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "stagehand.db")
+	open := func() *Store {
+		s, err := Open(ctx, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	day := time.Date(2026, 12, 23, 9, 0, 0, 0, time.UTC)
+	a, b := open(), open()
+	if err := a.InsertPipeline(ctx, Pipeline{Name: "p", SpecYAML: []byte("x"), SpecHash: "h", SourceDir: "/", Enabled: true, CreatedAt: day, UpdatedAt: day, MaxRunning: 64, MaxRunsPerDay: 5}); err != nil {
+		t.Fatal(err)
+	}
+	start := func(s *Store, at time.Time) error {
+		_, err := s.CreateRun(ctx, Run{Pipeline: "p", Trigger: "manual", SpecYAML: []byte("x"), SpecHash: "h", SourceDir: "/", CreatedAt: at}, []string{"a"})
+		return err
+	}
+	var started, refused atomic.Int64
+	var wg sync.WaitGroup
+	for i := range 24 {
+		s := []*Store{a, b}[i%2]
+		wg.Go(func() {
+			switch err := start(s, day); {
+			case err == nil:
+				started.Add(1)
+			case errors.Is(err, ErrActiveRun):
+				refused.Add(1)
+			default:
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	if started.Load() != 5 || refused.Load() != 19 {
+		t.Fatalf("started %d, refused %d; want 5 and 19", started.Load(), refused.Load())
+	}
+	a.Close()
+	b.Close()
+	s := open()
+	defer s.Close()
+	if n, err := s.StartsOn(ctx, "p", day); err != nil || n != 5 {
+		t.Errorf("counted %d starts, %v; want 5: refused ones do not count", n, err)
+	}
+	if err := start(s, day.Add(14*time.Hour)); !errors.Is(err, ErrActiveRun) {
+		t.Errorf("a start later that day, after a reopen: %v; want ErrActiveRun", err)
+	}
+	if err := start(s, day.Add(15*time.Hour)); err != nil {
+		t.Errorf("the first start of the next UTC day: %v", err)
 	}
 }

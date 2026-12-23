@@ -206,6 +206,17 @@ var migrations = []string{
 	// not needed, and a stage resume --from named, which runs even so.
 	`ALTER TABLE stage_attempts ADD COLUMN skip_json TEXT NOT NULL DEFAULT '';
 	ALTER TABLE run_stages ADD COLUMN forced INTEGER NOT NULL DEFAULT 0;`,
+	// 7 (#120): max_runs_per_day, stored beside the spec like max_running (0:
+	// no ceiling), and how many times each pipeline started or resumed a run
+	// on a UTC day. A resume leaves no row of its own in runs, so the starts
+	// are counted here.
+	`ALTER TABLE pipelines ADD COLUMN max_runs_per_day INTEGER NOT NULL DEFAULT 0;
+	CREATE TABLE run_starts (
+		pipeline TEXT NOT NULL,
+		day      TEXT NOT NULL,
+		starts   INTEGER NOT NULL,
+		PRIMARY KEY (pipeline, day)
+	);`,
 }
 
 func (s *Store) migrate(ctx context.Context) error {
@@ -285,19 +296,22 @@ type Pipeline struct {
 	// MaxRunning is the spec's max_running, stored so run admission reads
 	// the current limit inside its own transaction (#55).
 	MaxRunning int
+	// MaxRunsPerDay is the spec's max_runs_per_day, stored for the same
+	// reason; 0 is no ceiling (#120).
+	MaxRunsPerDay int
 }
 
 // RunLimit is the registered cap on running runs (at least 1), the value
 // admission enforces; prechecks use it so they agree with admission.
 func (p Pipeline) RunLimit() int { return max(p.MaxRunning, 1) }
 
-const pipelineCols = `name, spec_yaml, spec_hash, source_dir, enabled, next_due_at, created_at, updated_at, max_running`
+const pipelineCols = `name, spec_yaml, spec_hash, source_dir, enabled, next_due_at, created_at, updated_at, max_running, max_runs_per_day`
 
 func scanPipeline(row interface{ Scan(...any) error }) (Pipeline, error) {
 	var p Pipeline
 	var next sql.NullString
 	var created, updated string
-	if err := row.Scan(&p.Name, &p.SpecYAML, &p.SpecHash, &p.SourceDir, &p.Enabled, &next, &created, &updated, &p.MaxRunning); err != nil {
+	if err := row.Scan(&p.Name, &p.SpecYAML, &p.SpecHash, &p.SourceDir, &p.Enabled, &next, &created, &updated, &p.MaxRunning, &p.MaxRunsPerDay); err != nil {
 		return Pipeline{}, err
 	}
 	var err error
@@ -316,8 +330,8 @@ func scanPipeline(row interface{ Scan(...any) error }) (Pipeline, error) {
 // InsertPipeline registers a new pipeline. It fails with ErrExists if the
 // name is taken.
 func (s *Store) InsertPipeline(ctx context.Context, p Pipeline) error {
-	_, err := s.db.ExecContext(ctx, `INSERT INTO pipelines (`+pipelineCols+`) VALUES (?,?,?,?,?,?,?,?,?)`,
-		p.Name, p.SpecYAML, p.SpecHash, p.SourceDir, p.Enabled, fmtTimePtr(p.NextDueAt), fmtTime(p.CreatedAt), fmtTime(p.UpdatedAt), max(p.MaxRunning, 1))
+	_, err := s.db.ExecContext(ctx, `INSERT INTO pipelines (`+pipelineCols+`) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+		p.Name, p.SpecYAML, p.SpecHash, p.SourceDir, p.Enabled, fmtTimePtr(p.NextDueAt), fmtTime(p.CreatedAt), fmtTime(p.UpdatedAt), max(p.MaxRunning, 1), p.MaxRunsPerDay)
 	if err != nil && strings.Contains(err.Error(), "UNIQUE constraint failed") {
 		return fmt.Errorf("pipeline %q %w", p.Name, ErrExists)
 	}
@@ -326,8 +340,8 @@ func (s *Store) InsertPipeline(ctx context.Context, p Pipeline) error {
 
 // UpdatePipeline rewrites every mutable column of an existing pipeline.
 func (s *Store) UpdatePipeline(ctx context.Context, p Pipeline) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE pipelines SET spec_yaml=?, spec_hash=?, source_dir=?, enabled=?, next_due_at=?, updated_at=?, max_running=? WHERE name=?`,
-		p.SpecYAML, p.SpecHash, p.SourceDir, p.Enabled, fmtTimePtr(p.NextDueAt), fmtTime(p.UpdatedAt), max(p.MaxRunning, 1), p.Name)
+	res, err := s.db.ExecContext(ctx, `UPDATE pipelines SET spec_yaml=?, spec_hash=?, source_dir=?, enabled=?, next_due_at=?, updated_at=?, max_running=?, max_runs_per_day=? WHERE name=?`,
+		p.SpecYAML, p.SpecHash, p.SourceDir, p.Enabled, fmtTimePtr(p.NextDueAt), fmtTime(p.UpdatedAt), max(p.MaxRunning, 1), p.MaxRunsPerDay, p.Name)
 	return expectOne(res, err, "pipeline "+p.Name)
 }
 
@@ -523,7 +537,7 @@ func checkRegistration(ctx context.Context, tx *sql.Tx, r Run) error {
 
 // CreateRun inserts a running non-scheduled run and one pending row per
 // stage, atomically. It fails with ErrActiveRun if the pipeline has no free
-// run slot (see checkRunSlot). Scheduled runs go through CreateScheduledRun.
+// run slot (see takeRunSlot). Scheduled runs go through CreateScheduledRun.
 func (s *Store) CreateRun(ctx context.Context, r Run, stageIDs []string) (int64, error) {
 	if r.Trigger == TriggerSchedule {
 		return 0, errors.New("a scheduled run needs its slot: use CreateScheduledRun")
@@ -550,7 +564,7 @@ func (s *Store) createRun(ctx context.Context, r Run, stageIDs []string, slot *D
 			return 0, err
 		}
 	}
-	if err := checkRunSlot(ctx, tx, r.Pipeline, r.Trigger); err != nil {
+	if err := takeRunSlot(ctx, tx, r.Pipeline, r.Trigger, r.CreatedAt); err != nil {
 		return 0, err
 	}
 	res, err := tx.ExecContext(ctx, `INSERT INTO runs (pipeline, trigger, spec_yaml, spec_hash, source_dir, state, created_at) VALUES (?,?,?,?,?,?,?)`,
@@ -570,15 +584,18 @@ func (s *Store) createRun(ctx context.Context, r Run, stageIDs []string, slot *D
 	return id, tx.Commit()
 }
 
-// checkRunSlot fails with ErrActiveRun when the pipeline already has its
-// max_running running runs, or when a scheduled run would join another
-// running scheduled run (schedules coalesce). The limit is read here, in the
-// caller's transaction, so a replaced spec applies at once; a run whose
-// pipeline is gone gets one slot. Transactions take the write lock at BEGIN
-// (_txlock=immediate), so nothing changes before the caller's write.
-func checkRunSlot(ctx context.Context, tx *sql.Tx, pipeline, trigger string) error {
-	limit := 1
-	if err := tx.QueryRowContext(ctx, `SELECT max_running FROM pipelines WHERE name=?`, pipeline).Scan(&limit); err != nil && !errors.Is(err, sql.ErrNoRows) {
+// takeRunSlot admits one more start of the pipeline, a new run or a resume,
+// and counts it for the day of at. It fails with ErrActiveRun when the
+// pipeline already has its max_running running runs, when a scheduled run
+// would join another running scheduled run (schedules coalesce), or when the
+// UTC day already has its max_runs_per_day starts. The limits are read here,
+// in the caller's transaction, so a replaced spec applies at once; a run
+// whose pipeline is gone gets one slot. Transactions take the write lock at
+// BEGIN (_txlock=immediate), so nothing changes before the caller's write,
+// and a caller that rolls back uncounts the start.
+func takeRunSlot(ctx context.Context, tx *sql.Tx, pipeline, trigger string, at time.Time) error {
+	limit, perDay := 1, 0
+	if err := tx.QueryRowContext(ctx, `SELECT max_running, max_runs_per_day FROM pipelines WHERE name=?`, pipeline).Scan(&limit, &perDay); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
 	limit = max(limit, 1)
@@ -592,7 +609,25 @@ func checkRunSlot(ctx context.Context, tx *sql.Tx, pipeline, trigger string) err
 	if trigger == TriggerSchedule && scheduled > 0 {
 		return fmt.Errorf("pipeline %q already has a running scheduled run, and schedules do not overlap: %w", pipeline, ErrActiveRun)
 	}
+	var starts int
+	if err := tx.QueryRowContext(ctx, `INSERT INTO run_starts (pipeline, day, starts) VALUES (?,?,1)
+		ON CONFLICT (pipeline, day) DO UPDATE SET starts=starts+1 RETURNING starts`, pipeline, utcDay(at)).Scan(&starts); err != nil {
+		return err
+	}
+	if perDay > 0 && starts > perDay {
+		return fmt.Errorf("pipeline %q has used its max_runs_per_day %d; the next run can start at 00:00 UTC: %w", pipeline, perDay, ErrActiveRun)
+	}
 	return nil
+}
+
+func utcDay(at time.Time) string { return at.UTC().Format(time.DateOnly) }
+
+// StartsOn is how many times the pipeline started or resumed a run on the
+// UTC day of at.
+func (s *Store) StartsOn(ctx context.Context, pipeline string, at time.Time) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(starts), 0) FROM run_starts WHERE pipeline=? AND day=?`, pipeline, utcDay(at)).Scan(&n)
+	return n, err
 }
 
 // UsageLimitReason is the halt reason of a run a usage limit skipped.
@@ -775,8 +810,8 @@ type StageReset struct {
 
 // ResumeRun moves a parked run back to running and resets the given stages to
 // pending, in one transaction. It fails with ErrActiveRun if the pipeline has
-// no free run slot (see checkRunSlot).
-func (s *Store) ResumeRun(ctx context.Context, id int64, resets []StageReset) error {
+// no free run slot at the given time (see takeRunSlot).
+func (s *Store) ResumeRun(ctx context.Context, id int64, resets []StageReset, at time.Time) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -800,7 +835,7 @@ func (s *Store) ResumeRun(ctx context.Context, id int64, resets []StageReset) er
 	if deleted.Valid {
 		return fmt.Errorf("run %d cannot be resumed: its files and payload were deleted at %s", id, deleted.String)
 	}
-	if err := checkRunSlot(ctx, tx, pipeline, trigger); err != nil {
+	if err := takeRunSlot(ctx, tx, pipeline, trigger, at); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE runs SET state=?, halt_stage='', halt_reason='', cancel_requested=0, finished_at=NULL WHERE id=?`, RunRunning, id); err != nil {

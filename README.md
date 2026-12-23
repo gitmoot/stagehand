@@ -56,6 +56,7 @@ stages:
 | `schedule.at` | RFC 3339 time. Due times become `at + k*interval` |
 | `events.max_queued` | Opt in to event triggers; at most this many events wait (see [Starting pipelines from events](#starting-pipelines-from-events)) |
 | `max_running` | How many runs of this pipeline may be running at once, 1 to 64 (default 1; see "Runs at once" under [How a run works](#how-a-run-works)) |
+| `max_runs_per_day` | How many runs may start per UTC day, at least 1. Left out: no ceiling (see "Runs per day" under [How a run works](#how-a-run-works)) |
 | `env_file` | Absolute path to a `KEY=VALUE` file of secrets. It must be private (mode `0600`) |
 | `env` | Non-secret default values |
 | `stages` | The stages |
@@ -346,6 +347,13 @@ Unit files and an example config are in [`deploy/`](deploy/).
   become a single run. Each run has its own work directory; stages of different runs share only
   the executor limits (see `max_parallel` above for agent stages). Shell stages of concurrent runs
   must not compete for the same files, ports or other machine-wide resources.
+- **Runs per day:** with `max_runs_per_day: N`, at most N runs start per UTC day. Every start
+  counts, however it was triggered and however the run ends, and so does every resume, because it
+  runs stages again. A skipped run does not count. The count is kept in the database, so restarts,
+  `add --replace` and removing the pipeline do not reset it; starts from before the key was set
+  that day count too. Once the day is full, `run` and `resume` are refused, queued events wait, and
+  a schedule that comes due stays due; the next one starts at 00:00 UTC. A raised limit applies at
+  once.
 - **Crash recovery:** if stagehand stops or crashes during a stage, the next start marks that
   attempt `interrupted` and parks the run. It never retries the stage on its own, because a
   half-done stage may have side effects. A shell stage's command is held until its process group
@@ -401,7 +409,8 @@ stages:
 
 **How events run**
 - Runs start in arrival order, at most `max_running` at once (default 1). Agent stages still
-  share the sandbox `max_parallel` at a time.
+  share the sandbox `max_parallel` at a time. With `max_runs_per_day` used up, events wait for the
+  next UTC day, still counting against `max_queued`.
 - When `max_queued` events are already waiting, a new trigger is refused and nothing is stored, so
   the caller knows to retry. Accepted events are never lost or run twice.
 - A disabled pipeline refuses events; its queued events wait until it is enabled again.
@@ -575,6 +584,7 @@ version
       "active_run_id": null,
       "active_run_ids": [],
       "max_running": 1,
+      "runs_today": 1,
       "queued_events": 0,
       "last_run": {
         "id": 12, "trigger": "schedule", "state": "succeeded",
@@ -594,6 +604,9 @@ as `"failed_stages": ["animate_2"]`; the key is absent otherwise.
 many may run at once. `active_run_id` is the first of `active_run_ids` (or `null`), kept for
 readers written before a pipeline could have several. The plain `stagehand status` table shows the
 same as `RUNNING`, for example `2/3`.
+
+`runs_today` is how many runs and resumes started this UTC day. `max_runs_per_day` is next to it
+when the pipeline has one.
 
 The status listener accepts only loopback addresses. Put an authenticating proxy in front of it
 if anything off the host should read it.
