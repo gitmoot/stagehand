@@ -246,12 +246,22 @@ func (g *Gateway) bind() error {
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
 				return
 			}
-			if n := s.served.Add(1); s.limit.Calls > 0 && n > s.limit.Calls {
-				s.served.Add(-1)
-				s.limit.Over()
-				// omp retries a 429 or a 5xx, but not this.
-				http.Error(w, "call limit reached", http.StatusBadRequest)
+			// omp offers to send every turn of a pi-native model over one
+			// WebSocket (GET /v1/tunnel), where no turn could be counted.
+			// Refused, it sends each as a POST of its own.
+			if len(r.Header.Values("Upgrade")) > 0 {
+				http.NotFound(w, r)
 				return
+			}
+			// A GET, such as the model list omp fetches first, calls no model.
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				if n := s.served.Add(1); s.limit.Calls > 0 && n > s.limit.Calls {
+					s.served.Add(-1)
+					s.limit.Over()
+					// omp retries a 429 or a 5xx, but not this.
+					http.Error(w, "call limit reached", http.StatusBadRequest)
+					return
+				}
 			}
 			// The call ends when its attempt does, even mid-stream.
 			ctx, cancel := context.WithCancel(r.Context())

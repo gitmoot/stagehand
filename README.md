@@ -115,6 +115,8 @@ omp -p --mode=json --no-session --no-skills --no-rules --no-extensions --no-lsp 
   about 13 times a minute (omp 19.8.7), until the stage's `timeout`. With `max_calls`, the run
   gateway forwards that many calls, retries included, and refuses the next one. The stage then
   fails with `over max_calls`.
+  - Fetching the model list is not a call. The run gateway refuses omp's offer to send all its
+    turns over one WebSocket, so that each turn is a request it can count.
   - It counts what stagehand forwards. The model service behind the gateway may try a forwarded
     call more than once.
   - It holds per attempt. `retry` and a waited-out usage limit each start a new attempt.

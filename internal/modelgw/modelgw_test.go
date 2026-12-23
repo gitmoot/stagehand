@@ -131,6 +131,74 @@ func TestGatewayAdmitsOnlyOpenTokensAndStripsThem(t *testing.T) {
 	}
 }
 
+// What omp sends before its first call on the pi-native transport, the model
+// list and the offer to move all turns to one WebSocket, uses up no call; and
+// the WebSocket, which could carry any number of them, is never opened, with
+// a cap or without (#119).
+func TestGatewayCountsModelCallsOnly119(t *testing.T) {
+	var mu sync.Mutex
+	var seen []string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen = append(seen, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+		if r.Header.Get("Upgrade") != "" {
+			w.Header().Set("Connection", "Upgrade")
+			w.Header().Set("Upgrade", "websocket")
+			w.WriteHeader(http.StatusSwitchingProtocols)
+		}
+	}))
+	defer up.Close()
+	addr := freeAddr(t)
+	g := newGateway(t, addr, up.URL)
+	for name, calls := range map[string]int64{"capped": 1, "no cap": 0} {
+		t.Run(name, func(t *testing.T) {
+			mu.Lock()
+			seen = nil
+			mu.Unlock()
+			token, _ := NewToken()
+			over := 0
+			s, err := g.Open(token, testID, Limit{Calls: calls, Over: func() { over++ }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			get := func(path string, upgrade bool) int {
+				req, _ := http.NewRequest("GET", "http://"+addr+path, nil)
+				req.Header.Set("Authorization", "Bearer "+token)
+				if upgrade {
+					req.Header.Set("Connection", "Upgrade")
+					req.Header.Set("Upgrade", "websocket")
+				}
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp.Body.Close()
+				return resp.StatusCode
+			}
+			for range 2 {
+				if code := get("/v1/pi/models", false); code != http.StatusOK {
+					t.Errorf("model list: %d", code)
+				}
+				if code := get("/v1/tunnel", true); code != http.StatusNotFound {
+					t.Errorf("tunnel: %d, want 404", code)
+				}
+			}
+			resp := post(t, addr, token)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK || over != 0 || s.Requests() != 1 {
+				t.Errorf("the first call: %d, over %d times, counted %d", resp.StatusCode, over, s.Requests())
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if len(seen) != 3 || slices.Contains(seen, "GET /v1/tunnel") {
+				t.Errorf("upstream saw %v; want the two lists and the call", seen)
+			}
+		})
+	}
+}
+
 // The cap holds however the calls arrive, and one session's cap leaves the
 // others alone.
 func TestGatewayForwardsNoCallBeyondTheLimit(t *testing.T) {
