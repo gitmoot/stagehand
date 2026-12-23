@@ -361,9 +361,9 @@ Unit files and an example config are in [`deploy/`](deploy/).
   counts, however it was triggered and however the run ends, and so does every resume, because it
   runs stages again. A skipped run does not count. The count is kept in the database, so restarts,
   `add --replace` and removing the pipeline do not reset it; starts from before the key was set
-  that day count too. Once the day is full, `run` and `resume` are refused, queued events wait, and
-  a schedule that comes due stays due; the next one starts at 00:00 UTC. A raised limit applies at
-  once. `tick` does not wait for the next day, and `trigger --wait` exits **75** (EX_TEMPFAIL) and
+  that day count too (not those of a stagehand version without this key). Once the day is full,
+  `run` and `resume` are refused, queued events wait, and a schedule that comes due stays due; the
+  next one starts at 00:00 UTC. A raised limit applies at once. `tick` does not wait for the next day, and `trigger --wait` exits **75** (EX_TEMPFAIL) and
   leaves its event queued. The ceiling belongs to the registered pipeline: after `remove`, resumes of
   its old runs still count but are not limited.
 - **Crash recovery:** if stagehand stops or crashes during a stage, the next start marks that
