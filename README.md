@@ -118,9 +118,9 @@ omp -p --mode=json --no-session --no-skills --no-rules --no-extensions --no-lsp 
     `false`, those may be too low, for example because a call was cut off or omp stated no usage.
   - `model_calls`: how many calls the run gateway forwarded; `null` with the `local` executor, which
     does not count them.
-  - `models`: the models omp's auth-gateway says it called. It is empty when nothing says so. A
-    provider that answers with another model than it was asked for does not show here, because the
-    auth-gateway does not pass that on.
+  - `models_called`: the models omp's auth-gateway says it called, empty when it does not say. This is
+    not proof of who answered: a provider that answers with another model than it was asked for does
+    not show here, because the auth-gateway does not pass that on.
   - An attempt during which the runner crashed has no `usage`: nothing is known.
 - **Call cap:** `retry` counts omp runs, not model calls: omp retries a failing call by itself, up to
   about 13 times a minute (omp 19.8.7), until the stage's `timeout`. With `max_calls`, the run

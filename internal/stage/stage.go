@@ -94,7 +94,7 @@ type Usage struct {
 	ModelCalls *int64 `json:"model_calls"`
 	// Models names the models that were called, as omp's auth-gateway
 	// reports them.
-	Models []string `json:"models"`
+	Models []string `json:"models_called"`
 }
 
 // Executor runs one attempt. It must return when ctx is done, after stopping

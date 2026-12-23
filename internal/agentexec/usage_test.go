@@ -24,13 +24,13 @@ func TestUsageIsCompleteOnlyWhenEveryCallIsAccounted121(t *testing.T) {
 		lines []string
 		want  string
 	}{
-		"every call answered": {[]string{"m-1", "m-1"}, []string{answer, answer, end}, `{"complete":true,"model_calls":2,"models":["m-1"]}`},
-		"a call that failed":  {[]string{"529", "m-1"}, []string{answer, end}, `{"complete":true,"model_calls":2,"models":["m-1"]}`},
-		"another model too":   {[]string{"m-1", "m-2"}, []string{answer, answer, end}, `{"complete":true,"model_calls":2,"models":["m-1","m-2"]}`},
-		"no model named":      {[]string{"none"}, []string{answer, end}, `{"complete":true,"model_calls":1,"models":[]}`},
-		"an answer cut off":   {[]string{"m-1", "m-1"}, []string{cut, answer, end}, `{"complete":false,"model_calls":2,"models":["m-1"]}`},
-		"no usage stated":     {[]string{"m-1"}, []string{noUsage, end}, `{"complete":false,"model_calls":1,"models":["m-1"]}`},
-		"a call by a tool":    {[]string{"m-1", "m-1"}, []string{answer, end}, `{"complete":false,"model_calls":2,"models":["m-1"]}`},
+		"every call answered": {[]string{"m-1", "m-1"}, []string{answer, answer, end}, `{"complete":true,"model_calls":2,"models_called":["m-1"]}`},
+		"a call that failed":  {[]string{"529", "m-1"}, []string{answer, end}, `{"complete":true,"model_calls":2,"models_called":["m-1"]}`},
+		"another model too":   {[]string{"m-1", "m-2"}, []string{answer, answer, end}, `{"complete":true,"model_calls":2,"models_called":["m-1","m-2"]}`},
+		"no model named":      {[]string{"none"}, []string{answer, end}, `{"complete":true,"model_calls":1,"models_called":[]}`},
+		"an answer cut off":   {[]string{"m-1", "m-1"}, []string{cut, answer, end}, `{"complete":false,"model_calls":2,"models_called":["m-1"]}`},
+		"no usage stated":     {[]string{"m-1"}, []string{noUsage, end}, `{"complete":false,"model_calls":1,"models_called":["m-1"]}`},
+		"a call by a tool":    {[]string{"m-1", "m-1"}, []string{answer, end}, `{"complete":false,"model_calls":2,"models_called":["m-1"]}`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f, be, addr := newFake(t)
@@ -80,13 +80,13 @@ func TestUsageWithoutACountOrACall121(t *testing.T) {
 	// The local executor sees no calls, so it cannot vouch for the totals.
 	be := &fakeBackend{lines: []string{msg(`{"ok":true}`, 0.1), end}}
 	res := Executor{Backend: be}.Execute(context.Background(), newJob(t, 1))
-	if got, _ := json.Marshal(res.Usage); res.Outcome != stage.Succeeded || string(got) != `{"complete":false,"model_calls":null,"models":[]}` {
+	if got, _ := json.Marshal(res.Usage); res.Outcome != stage.Succeeded || string(got) != `{"complete":false,"model_calls":null,"models_called":[]}` {
 		t.Errorf("uncounted: %s, usage %s", res.Outcome, got)
 	}
 	job := newJob(t, 1)
 	job.Stage.Inputs = []string{"missing.json"}
 	res = Executor{Backend: &fakeBackend{}}.Execute(context.Background(), job)
-	if got, _ := json.Marshal(res.Usage); string(got) != `{"complete":true,"model_calls":0,"models":[]}` {
+	if got, _ := json.Marshal(res.Usage); string(got) != `{"complete":true,"model_calls":0,"models_called":[]}` {
 		t.Errorf("failed before omp: usage %s", got)
 	}
 }
