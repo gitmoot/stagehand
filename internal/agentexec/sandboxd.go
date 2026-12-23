@@ -120,11 +120,11 @@ type Sandboxd struct {
 	// ReattachWindow and ReattachWait time re-attaching a cut omp stream
 	// (sandboxd.Attach's Window and Wait); zero means sandboxd's defaults.
 	ReattachWindow, ReattachWait time.Duration
-	// PingWindow bounds the check that sandboxd answers at all: a tunnel to a
+	Log                          *slog.Logger
+	// pingWindow bounds the check that sandboxd answers at all: a tunnel to a
 	// host that went down can accept a connection and stay silent. Zero means
-	// 10 s.
-	PingWindow time.Duration
-	Log        *slog.Logger
+	// 10 s; only tests set it.
+	pingWindow time.Duration
 }
 
 // maxTTL is the instance's VM lifetime.
@@ -162,7 +162,7 @@ func (s Sandboxd) Run(ctx context.Context, req Request, onLine func([]byte)) (in
 	// While its host reboots, sandboxd refuses nothing: it does not answer. A
 	// create that got no answer may have started a VM, so ask first, with a
 	// request that cannot (#112).
-	pingCtx, cancelPing := context.WithTimeout(ctx, cmp.Or(s.PingWindow, 10*time.Second))
+	pingCtx, cancelPing := context.WithTimeout(ctx, cmp.Or(s.pingWindow, 10*time.Second))
 	err = s.Client.Ping(pingCtx)
 	cancelPing()
 	if err != nil {

@@ -173,7 +173,8 @@ In production, each attempt of an agent stage runs in a fresh
 uid 1000), and the VM is destroyed afterwards.
 
 - **What goes into the VM:** the stage's prompt and its `inputs`, each a regular file: the runner refuses a
-  symlink, which could name any file it can read. The VM gets no environment variables and
+  symlink, which could name any file it can read. A stage whose prompt carries the text of its inputs
+  gets one omp settings file instead of the input files. The VM gets no environment variables and
   no credentials from the host.
 - **Model calls:** the guest's omp sends them to `http://10.0.2.2:<host-port>`, the only host port
   a sandboxd instance exposes. There, stagehand runs a **run gateway** for the length of the

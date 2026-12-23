@@ -611,8 +611,8 @@ func TestSandboxdNotAnsweringDefersTheAttempt(t *testing.T) {
 			}
 			t.Cleanup(func() { ln.Close() })
 			be.Client = &sandboxd.Client{BaseURL: "http://" + ln.Addr().String(), APIKey: "key"}
-			be.PingWindow = 50 * time.Millisecond
-			return func() { be.Client, be.PingWindow = live, 0 }
+			be.pingWindow = 50 * time.Millisecond
+			return func() { be.Client, be.pingWindow = live, 0 }
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

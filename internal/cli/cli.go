@@ -794,8 +794,9 @@ func (a *app) serve(ctx context.Context, args []string) error {
 		return err
 	}
 	defer claim.Release()
-	// With the claim held, no other binary can upgrade the database any more.
-	// One may have since it was opened.
+	// Another binary may have upgraded the database since it was opened. With
+	// the claim held, no new upgrade can start. One already in progress is
+	// caught by Recover, which checks again under the home lock.
 	if err := a.store.CheckSchema(ctx); err != nil {
 		return err
 	}

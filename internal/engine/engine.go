@@ -527,7 +527,7 @@ func (e *Engine) Loop(ctx context.Context, opts LoopOptions) error {
 		poll = DefaultPoll
 	}
 	lastSweep := e.now()
-	sweep := func() {
+	sweep := func(ctx context.Context) {
 		if serr := e.SweepCleanups(ctx); serr != nil && ctx.Err() == nil {
 			e.Log.Error("cleanup sweep", "err", serr)
 		}
@@ -548,9 +548,29 @@ func (e *Engine) Loop(ctx context.Context, opts LoopOptions) error {
 			if e.inflightCount() == 0 {
 				return nil
 			}
-			// The next executor cannot sweep before it has the lock.
+			// The next executor cannot sweep before it has the lock. It must
+			// not wait for this sweep either: a backend can be slow or
+			// silent, so the sweep ends with the last running stage.
 			if e.now().Sub(lastSweep) >= CleanupInterval {
-				sweep()
+				sweepCtx, cancel := context.WithCancel(ctx)
+				swept := make(chan struct{})
+				go func() {
+					defer close(swept)
+					sweep(sweepCtx)
+				}()
+				for sweeping := true; sweeping; {
+					if e.inflightCount() == 0 {
+						cancel()
+					}
+					select {
+					case <-swept:
+						sweeping = false
+					case <-e.wake:
+					case <-time.After(poll):
+					}
+				}
+				cancel()
+				continue
 			}
 			select {
 			case <-ctx.Done():
@@ -607,7 +627,7 @@ func (e *Engine) Loop(ctx context.Context, opts LoopOptions) error {
 			}
 		}
 		if e.now().Sub(lastSweep) >= CleanupInterval || (opts.UntilIdle && !busy) {
-			sweep()
+			sweep(ctx)
 		}
 		if err == nil && e.goalMet(ctx, opts, d) {
 			e.foldFinished(ctx, opts, d)

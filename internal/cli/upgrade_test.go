@@ -1,8 +1,10 @@
 package cli
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -121,5 +123,65 @@ func TestAServiceDoesNotRunOnAnUpgradedDatabase131(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("serve runs on a database of another version")
+	}
+}
+
+// A database upgraded between serve's open and its claim stops serve at once,
+// before its listeners start, also while another command runs stages (#133).
+func TestServeChecksTheSchemaOnceClaimed133(t *testing.T) {
+	home := t.TempDir()
+	a, err := open(context.Background(), home, "", io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.close()
+	get, set := schemaVersion(t, home)
+	set(get() + 1)
+	lock, err := homelock.TryAcquire(homelock.Path(home), homelock.ModeCLI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Release()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := a.serve(ctx, nil); err == nil || !strings.Contains(err.Error(), "schema version") {
+		t.Errorf("serve: %v; want the schema refused", err)
+	}
+}
+
+// A new version can refuse a spec that an older one stored. serve names each
+// enabled pipeline this stops (#123).
+func TestServeWarnsAboutSpecsThatNoLongerLoad123(t *testing.T) {
+	home := t.TempDir()
+	for name, enable := range map[string]bool{"broken-on": true, "broken-off": false, "good": true} {
+		file := filepath.Join(t.TempDir(), "p.yaml")
+		if err := os.WriteFile(file, []byte("name: "+name+"\nstages:\n  - {id: a, cmd: 'true'}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		args := []string{"add", file}
+		if enable {
+			args = append(args, "--enable")
+		}
+		if code, _, errs := runCLI(home, args...); code != 0 {
+			t.Fatal(errs)
+		}
+	}
+	db, err := sql.Open("sqlite", filepath.Join(home, "stagehand.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`UPDATE pipelines SET spec_yaml = spec_yaml || 'no_such_key: 1' WHERE name LIKE 'broken-%'`); err != nil {
+		t.Fatal(err)
+	}
+	log := startServe(t, home)
+	waitLog(t, log, `stored spec does not load.*pipeline=broken-on`)
+	time.Sleep(200 * time.Millisecond)
+	raw, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(raw), "stored spec does not load"); n != 1 {
+		t.Errorf("%d warnings, want only the one about broken-on:\n%s", n, raw)
 	}
 }

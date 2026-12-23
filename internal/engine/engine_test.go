@@ -29,6 +29,8 @@ type fakeExec struct {
 	started chan string
 	// cleanupFails makes the next N Cleanup calls fail.
 	cleanupFails int
+	// cleanupHangs makes Cleanup calls answer only when their ctx ends.
+	cleanupHangs bool
 	// keepResource skips Release, as if confirming the cleanup failed.
 	keepResource bool
 	// release ends "fail-later" (then fails) and "ok-later" (then succeeds)
@@ -109,10 +111,16 @@ func (f *fakeExec) Execute(ctx context.Context, job stage.Job) stage.Result {
 	panic("unknown step " + step)
 }
 
-func (f *fakeExec) Cleanup(_ context.Context, resource string) (bool, error) {
+func (f *fakeExec) Cleanup(ctx context.Context, resource string) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.cleaned = append(f.cleaned, resource)
+	if f.cleanupHangs {
+		f.mu.Unlock()
+		<-ctx.Done()
+		f.mu.Lock()
+		return false, ctx.Err()
+	}
 	if f.cleanupFails > 0 {
 		f.cleanupFails--
 		return false, errors.New("sandboxd unavailable")
@@ -1222,41 +1230,74 @@ func TestAStoredSkipListCannotSkipAnUnrelatedStage77(t *testing.T) {
 }
 
 // While a holder finishes its stages for a waiting serve, that serve cannot
-// sweep yet, so the holder still does (#110).
+// sweep yet, so the holder still does (#110). A backend that does not answer
+// the sweep must not delay the hand-over.
 func TestYieldingHolderStillSweeps110(t *testing.T) {
-	h := newHarness(t, map[string][]string{"a": {"ok"}, "b": {"ok-later"}})
-	h.ex.keepResource, h.ex.cleanupFails = true, 1
-	h.add("name: p\nstages:\n  - {id: a, cmd: x}\n", false)
-	h.runToEnd(h.start("p"))
-	if got := pendingResources(t, h); !slices.Equal(got, []string{"fake:a"}) {
-		t.Fatalf("pending %v, want [fake:a]", got)
-	}
-	h.ex.keepResource = false
-	h.ex.started, h.ex.release = make(chan string, 1), make(chan struct{})
-	h.add("name: q\nstages:\n  - {id: b, cmd: x}\n", false)
-	id := h.start("q")
-	start, late := h.now, atomic.Bool{}
-	h.eng.Now = func() time.Time {
-		if late.Load() {
-			return start.Add(CleanupInterval)
-		}
-		return start
-	}
-	errc := make(chan error, 1)
-	go func() {
-		errc <- h.eng.Loop(context.Background(), LoopOptions{Only: map[int64]bool{id: true}, UntilIdle: true, Yield: late.Load})
-	}()
-	<-h.ex.started
-	late.Store(true)
-	for deadline := time.Now().Add(10 * time.Second); slices.Contains(pendingResources(t, h), "fake:a"); time.Sleep(5 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Error("nothing was swept while the holder yields")
-			break
-		}
-	}
-	close(h.ex.release)
-	if err := <-errc; err != nil {
-		t.Fatal(err)
+	for name, hangs := range map[string]bool{"backend answers": false, "backend is silent": true} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t, map[string][]string{"a": {"ok"}, "b": {"ok-later"}})
+			h.ex.keepResource, h.ex.cleanupFails = true, 1
+			h.add("name: p\nstages:\n  - {id: a, cmd: x}\n", false)
+			h.runToEnd(h.start("p"))
+			if got := pendingResources(t, h); !slices.Equal(got, []string{"fake:a"}) {
+				t.Fatalf("pending %v, want [fake:a]", got)
+			}
+			h.ex.keepResource, h.ex.cleanupHangs = false, hangs
+			h.ex.started, h.ex.release = make(chan string, 1), make(chan struct{})
+			h.add("name: q\nstages:\n  - {id: b, cmd: x}\n", false)
+			id := h.start("q")
+			var yield, late atomic.Bool
+			var asked atomic.Int32
+			start := h.now
+			h.eng.Now = func() time.Time {
+				if late.Load() {
+					return start.Add(CleanupInterval)
+				}
+				return start
+			}
+			swept := func() int {
+				h.ex.mu.Lock()
+				defer h.ex.mu.Unlock()
+				return len(h.ex.cleaned)
+			}
+			errc := make(chan error, 1)
+			go func() {
+				errc <- h.eng.Loop(context.Background(), LoopOptions{Only: map[int64]bool{id: true}, UntilIdle: true, Yield: func() bool {
+					if yield.Load() {
+						asked.Add(1)
+						return true
+					}
+					return false
+				}})
+			}()
+			wait := func(what string, ok func() bool) {
+				t.Helper()
+				for deadline := time.Now().Add(10 * time.Second); !ok(); time.Sleep(time.Millisecond) {
+					if time.Now().After(deadline) {
+						t.Fatalf("no %s", what)
+					}
+				}
+			}
+			<-h.ex.started
+			yield.Store(true)
+			// The sweep is due only once Loop is past its ordinary pass.
+			wait("second question to Yield", func() bool { return asked.Load() >= 2 })
+			before := swept()
+			late.Store(true)
+			wait("sweep while the holder yields", func() bool { return swept() > before })
+			if !hangs {
+				wait("confirmed cleanup", func() bool { return !slices.Contains(pendingResources(t, h), "fake:a") })
+			}
+			close(h.ex.release)
+			select {
+			case err := <-errc:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("the holder waits for its sweep after its last stage ended")
+			}
+		})
 	}
 }
 
