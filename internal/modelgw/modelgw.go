@@ -393,7 +393,8 @@ type Calls struct {
 	Models    []string // the models called, in order of first use, as omp's auth-gateway names them
 }
 
-// Calls is final once the session is closed.
+// Calls is what the session saw so far. After Close a request that was still
+// running can add a refusal or a model name, but no call.
 func (s *Session) Calls() Calls {
 	s.s.mu.Lock()
 	defer s.s.mu.Unlock()

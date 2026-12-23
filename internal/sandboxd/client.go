@@ -269,6 +269,13 @@ type Attach struct {
 	Note func(string)
 }
 
+func (a Attach) window() time.Duration {
+	if a.Window <= 0 || a.Window >= Retention {
+		return DefaultAttachWindow
+	}
+	return a.Window
+}
+
 const maxAttachWait = 10 * time.Second
 
 // Retention is how long sandboxd keeps a tagged command's output and exit
@@ -304,10 +311,7 @@ func (c *Client) ExecAttached(ctx context.Context, sb Sandbox, p Process, a Atta
 	if first <= 0 {
 		first = time.Second
 	}
-	window := a.Window
-	if window <= 0 || window >= Retention {
-		window = DefaultAttachWindow
-	}
+	window := a.window()
 	var (
 		deadline time.Time
 		wait     = first

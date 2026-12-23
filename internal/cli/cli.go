@@ -794,6 +794,12 @@ func (a *app) serve(ctx context.Context, args []string) error {
 		return err
 	}
 	defer claim.Release()
+	// Another binary may have upgraded the database since it was opened. With
+	// the claim held, no new upgrade can start. One already in progress is
+	// caught by Recover, which checks again under the home lock.
+	if err := a.store.CheckSchema(ctx); err != nil {
+		return err
+	}
 	// The listeners need no home lock (any process may read the store and
 	// queue events), so they answer while serve waits for it.
 	if *statusAddr != "" {
@@ -826,6 +832,15 @@ func (a *app) serve(ctx context.Context, args []string) error {
 	}
 	a.engine.Poll = *poll
 	a.log.Info("serving", "home", a.home, "version", buildinfo.String())
+	pipelines, err := a.store.ListPipelines(ctx)
+	if err != nil {
+		return err
+	}
+	for _, p := range pipelines {
+		if _, err := spec.Load(p.SpecYAML); err != nil && p.Enabled {
+			a.log.Warn("this pipeline does not run: its stored spec does not load in this version; add it again", "pipeline", p.Name, "err", err)
+		}
+	}
 	if a.gw != nil {
 		if risk := a.gw.PortRisk(); risk != "" {
 			a.log.Warn("run gateway: agent stages may fail to start", "reason", risk)

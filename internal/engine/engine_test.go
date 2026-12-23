@@ -1,11 +1,13 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -29,6 +31,8 @@ type fakeExec struct {
 	started chan string
 	// cleanupFails makes the next N Cleanup calls fail.
 	cleanupFails int
+	// cleanupHangs makes Cleanup calls answer only when their ctx ends.
+	cleanupHangs bool
 	// keepResource skips Release, as if confirming the cleanup failed.
 	keepResource bool
 	// release ends "fail-later" (then fails) and "ok-later" (then succeeds)
@@ -109,10 +113,16 @@ func (f *fakeExec) Execute(ctx context.Context, job stage.Job) stage.Result {
 	panic("unknown step " + step)
 }
 
-func (f *fakeExec) Cleanup(_ context.Context, resource string) (bool, error) {
+func (f *fakeExec) Cleanup(ctx context.Context, resource string) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.cleaned = append(f.cleaned, resource)
+	if f.cleanupHangs {
+		f.mu.Unlock()
+		<-ctx.Done()
+		f.mu.Lock()
+		return false, ctx.Err()
+	}
 	if f.cleanupFails > 0 {
 		f.cleanupFails--
 		return false, errors.New("sandboxd unavailable")
@@ -1218,5 +1228,102 @@ func TestAStoredSkipListCannotSkipAnUnrelatedStage77(t *testing.T) {
 	}
 	if d.State != store.RunFailed || d.HaltStage != "sel" || !strings.Contains(d.HaltReason, "refused") {
 		t.Errorf("run %s at %q (%s), want failed at sel with the list refused", d.State, d.HaltStage, d.HaltReason)
+	}
+}
+
+// While a holder finishes its stages for a waiting serve, that serve cannot
+// sweep yet, so the holder still does (#110). A backend that does not answer
+// the sweep must delay neither the hand-over nor a cancel.
+func TestYieldingHolderStillSweeps110(t *testing.T) {
+	for name, tc := range map[string]struct{ hangs, cancel bool }{
+		"backend answers":                  {},
+		"backend is silent":                {hangs: true},
+		"backend is silent, run cancelled": {hangs: true, cancel: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t, map[string][]string{"a": {"ok"}, "b": {"ok-later"}})
+			h.ex.keepResource, h.ex.cleanupFails = true, 1
+			h.add("name: p\nstages:\n  - {id: a, cmd: x}\n", false)
+			h.runToEnd(h.start("p"))
+			if got := pendingResources(t, h); !slices.Equal(got, []string{"fake:a"}) {
+				t.Fatalf("pending %v, want [fake:a]", got)
+			}
+			h.ex.keepResource, h.ex.cleanupHangs = false, tc.hangs
+			var log bytes.Buffer
+			h.eng.Log = slog.New(slog.NewTextHandler(&log, nil))
+			h.ex.started, h.ex.release = make(chan string, 1), make(chan struct{})
+			h.add("name: q\nstages:\n  - {id: b, cmd: x}\n", false)
+			id := h.start("q")
+			var yield, late atomic.Bool
+			var asked atomic.Int32
+			start := h.now
+			h.eng.Now = func() time.Time {
+				if late.Load() {
+					return start.Add(CleanupInterval)
+				}
+				return start
+			}
+			swept := func() int {
+				h.ex.mu.Lock()
+				defer h.ex.mu.Unlock()
+				return len(h.ex.cleaned)
+			}
+			errc := make(chan error, 1)
+			go func() {
+				errc <- h.eng.Loop(context.Background(), LoopOptions{Only: map[int64]bool{id: true}, UntilIdle: true, Yield: func() bool {
+					if yield.Load() {
+						asked.Add(1)
+						return true
+					}
+					return false
+				}})
+			}()
+			wait := func(what string, ok func() bool) {
+				t.Helper()
+				for deadline := time.Now().Add(10 * time.Second); !ok(); time.Sleep(time.Millisecond) {
+					if time.Now().After(deadline) {
+						t.Fatalf("no %s", what)
+					}
+				}
+			}
+			<-h.ex.started
+			yield.Store(true)
+			// The sweep is due only once Loop is past its ordinary pass.
+			wait("second question to Yield", func() bool { return asked.Load() >= 2 })
+			before := swept()
+			late.Store(true)
+			wait("sweep while the holder yields", func() bool { return swept() > before })
+			if !tc.hangs {
+				wait("confirmed cleanup", func() bool { return !slices.Contains(pendingResources(t, h), "fake:a") })
+			}
+			if tc.cancel {
+				if err := h.eng.Cancel(context.Background(), id); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				close(h.ex.release)
+			}
+			select {
+			case err := <-errc:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("the holder waits for its sweep")
+			}
+			if strings.Contains(log.String(), "level=ERROR") {
+				t.Errorf("ending the sweep is logged as an error:\n%s", log.String())
+			}
+		})
+	}
+}
+
+// A due time that has passed wakes Loop once. Kept, it would make Loop spin
+// (#106).
+func TestAPassedDueTimeWakesLoopOnce106(t *testing.T) {
+	h := newHarness(t, nil)
+	h.eng.noteDue(h.now.Add(-time.Second))
+	if first, next := h.eng.sleepFor(time.Minute), h.eng.sleepFor(time.Minute); first != 0 || next != time.Minute {
+		t.Errorf("sleeps %s, then %s; want 0s, then 1m0s", first, next)
 	}
 }

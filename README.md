@@ -80,7 +80,7 @@ Agent stage keys (`agent: omp`):
 |---|---|
 | `agent` | `omp` |
 | `model`, `effort` | omp `--model` and `--thinking` (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `auto`) |
-| `prompt` or `prompt_file` | The instructions. `prompt_file` is resolved relative to the spec's directory |
+| `prompt` or `prompt_file` | The instructions. `prompt_file` is resolved relative to the spec's directory and must be a regular file, not a symlink |
 | `inputs` | Files from `$STAGEHAND_WORK` copied into the agent's working directory. A stage with neither `read` nor `grep` gets their text in its prompt instead (see [Agent stages](#agent-stages)) |
 | `output` | Required. File in `$STAGEHAND_WORK` that the **runner** writes from the agent's final answer, which must be JSON |
 | `tools` | Read-only omp tools: `read`, `web_search`, `grep`, `glob`. Left out: `read, web_search`. An empty list (`tools: []`): no tools at all, so the agent sees only its prompt. `tools:` without a value is an error |
@@ -111,10 +111,11 @@ omp -p --mode=json --no-session --no-skills --no-rules --no-extensions --no-lsp 
   and says that it is data.
   - The files must be UTF-8 text without NUL bytes, and the whole prompt at most 96 KiB. Otherwise
     the stage fails without a model call.
-  - Every `@` in the text is written as `\u0040` and every `^` as `\u005e`, because omp acts on some
-    text in a prompt itself, tools or not: it opens each `@path`, and `^provider/model` names a
-    model. The agent is told so, and in its JSON answer the escapes are `@` and `^` again. For such
-    a stage omp's keywords (`ultrathink` and the like) are switched off.
+  - A few characters in the text are written as JSON escapes (`@` as `\u0040`), because omp acts on
+    some text in a prompt itself, tools or not: it opens each `@path`, `^provider/model` names a
+    model, and icon-font (private-use) characters and `⟦` make it add instructions. The agent is
+    told so, and in its JSON answer the escapes are the plain characters again. For such a stage a
+    small omp settings file goes along that switches omp's keywords (`ultrathink` and the like) off.
   - Your own `prompt` is not changed, so leave `@path` out of it.
 - **Success is read from omp's event stream, not its exit code.** omp exits 0 even when a turn
   fails. A failed turn, a retry omp gave up on, a cut-off answer or a stream with no final
@@ -171,8 +172,9 @@ In production, each attempt of an agent stage runs in a fresh
 [sandboxd](https://github.com/gitmoot/sandboxd) Firecracker VM (strict profile, guest user
 uid 1000), and the VM is destroyed afterwards.
 
-- **What goes into the VM:** only the stage's `inputs`, each a regular file: the runner refuses a
-  symlink, which could name any file it can read. The VM gets no environment variables and
+- **What goes into the VM:** the stage's prompt and its `inputs`, each a regular file: the runner refuses a
+  symlink, which could name any file it can read. A stage whose prompt carries the text of its inputs
+  gets one omp settings file instead of the input files. The VM gets no environment variables and
   no credentials from the host.
 - **Model calls:** the guest's omp sends them to `http://10.0.2.2:<host-port>`, the only host port
   a sandboxd instance exposes. There, stagehand runs a **run gateway** for the length of the
@@ -587,7 +589,9 @@ version
   - **`serve` starts while a one-off command holds it:** `serve` waits, already answering on
     `--status-addr` and `--trigger-addr`, and no other command takes the lock before it. The
     holder lets its running stages finish and starts no more; `serve` continues its runs, and
-    the command still waits for the result. A second `serve` for the same home is refused.
+    the command still waits for the result. A second `serve` for the same home is refused. A
+    `serve` that must first upgrade the database exits instead of waiting (see
+    [Upgrading and rolling back](#upgrading-and-rolling-back)).
 - **Exit status:** whenever `run` or `resume` reports a finished run (it ran here, it waited,
   or another process settled it first), it prints the run and exits non-zero unless the run
   succeeded: 75 when a usage limit skipped it, 130 when interrupted, 1 otherwise. A queued
@@ -650,6 +654,7 @@ Wants=network-online.target
 Environment=HOME=/root
 ExecStart=/usr/local/bin/stagehand --home /var/lib/stagehand serve --status-addr 127.0.0.1:8795
 Restart=on-failure
+RestartSec=10
 KillMode=control-group
 TimeoutStopSec=60
 
@@ -674,8 +679,11 @@ WantedBy=multi-user.target
 3. Put the new binary next to the old one, then `mv` it over `/usr/local/bin/stagehand`. Renaming
    on the same filesystem is atomic and avoids "text file busy".
 4. `systemctl start stagehand`, then check `stagehand version` and `GET /status`.
-   The service upgrades the database when it starts. No command of a newer binary upgrades it while
-   a service or another command runs stages on that home: it fails and changes nothing.
+   - The service upgrades the database when it starts. No command of a newer binary, `serve`
+     included, upgrades it while another process runs stages on that home: it exits and changes
+     nothing. If a one-off command is still running, systemd starts the service again until it ends.
+   - A newer version can refuse a stored spec that an older one accepted. That pipeline has an
+     `error` in the status and a warning in the log, and does not run until it is added again.
 
 To roll back, do the same with the previous binary. The database only gets new migrations: an older
 binary refuses a newer schema rather than misreading it (`database schema version N is newer than

@@ -257,7 +257,11 @@ func (s *Store) migrate(ctx context.Context, lockPath string) error {
 	}
 	lock, err := homelock.TryAcquire(lockPath, homelock.ModeCLI)
 	if err != nil {
-		return fmt.Errorf("the database has schema version %d and this binary needs %d, but it cannot be upgraded now: %w. Use that process's own binary, or stop it; a service restarted with this binary upgrades the database", version, len(migrations), err)
+		hint := ""
+		if errors.Is(err, homelock.ErrHeld) {
+			hint = "; until that process ends, use its own binary"
+		}
+		return fmt.Errorf("the database has schema version %d and this binary needs %d, but it cannot be upgraded now: %w%s", version, len(migrations), err, hint)
 	}
 	defer lock.Release() // after the commit
 	for i := version; i < len(migrations); i++ {

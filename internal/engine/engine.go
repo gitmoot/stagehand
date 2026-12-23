@@ -439,6 +439,9 @@ func (e *Engine) SweepCleanups(ctx context.Context) error {
 				continue
 			}
 			d, err := c.Cleanup(ctx, p.Resource)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			if err != nil {
 				errs = append(errs, fmt.Errorf("%s: %w", kind, err))
 			}
@@ -526,7 +529,22 @@ func (e *Engine) Loop(ctx context.Context, opts LoopOptions) error {
 	if poll <= 0 {
 		poll = DefaultPoll
 	}
-	lastSweep := time.Now()
+	lastSweep := e.now()
+	sweep := func(ctx context.Context) {
+		if serr := e.SweepCleanups(ctx); serr != nil && ctx.Err() == nil {
+			e.Log.Error("cleanup sweep", "err", serr)
+		}
+		if rerr := e.applyRetention(ctx); rerr != nil && ctx.Err() == nil {
+			e.Log.Error("retention", "err", rerr)
+		}
+		lastSweep = e.now()
+	}
+	// While Loop yields, a sweep runs beside it: a backend can be slow or
+	// silent, and must not delay a cancel or the hand-over. swept is nil
+	// without one; lastSweep belongs to the sweep until swept closes.
+	var swept chan struct{}
+	endSweep := func() {}
+	defer func() { endSweep() }()
 	for {
 		// A caller's goal already met (e.g. its run settled while another
 		// process held the lock) ends the loop before it dispatches work.
@@ -539,15 +557,33 @@ func (e *Engine) Loop(ctx context.Context, opts LoopOptions) error {
 			if e.inflightCount() == 0 {
 				return nil
 			}
+			// The next executor cannot sweep before it has the lock.
+			if swept == nil && e.now().Sub(lastSweep) >= CleanupInterval {
+				sweepCtx, cancel := context.WithCancel(ctx)
+				done := make(chan struct{})
+				swept = done
+				endSweep = func() {
+					cancel()
+					<-done
+					swept = nil
+				}
+				go func() {
+					defer close(done)
+					sweep(sweepCtx)
+				}()
+			}
 			select {
 			case <-ctx.Done():
 				e.stopAll(opts.Only)
 				return ctx.Err()
+			case <-swept:
+				endSweep()
 			case <-e.wake:
 			case <-time.After(poll):
 			}
 			continue
 		}
+		endSweep()
 		if d != nil {
 			// Settle what needs no launch first (cancels, finished
 			// attempts, runs that can no longer progress), so a slot that
@@ -593,14 +629,8 @@ func (e *Engine) Loop(ctx context.Context, opts LoopOptions) error {
 				busy = true
 			}
 		}
-		if time.Since(lastSweep) >= CleanupInterval || (opts.UntilIdle && !busy) {
-			if serr := e.SweepCleanups(ctx); serr != nil && ctx.Err() == nil {
-				e.Log.Error("cleanup sweep", "err", serr)
-			}
-			if rerr := e.applyRetention(ctx); rerr != nil && ctx.Err() == nil {
-				e.Log.Error("retention", "err", rerr)
-			}
-			lastSweep = time.Now()
+		if e.now().Sub(lastSweep) >= CleanupInterval || (opts.UntilIdle && !busy) {
+			sweep(ctx)
 		}
 		if err == nil && e.goalMet(ctx, opts, d) {
 			e.foldFinished(ctx, opts, d)
