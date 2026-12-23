@@ -33,7 +33,7 @@ const MinMaxTime = 30 * time.Second
 // it; prompt goes after "--".
 func Args(st spec.Stage, maxTime time.Duration, prompt string) ([]string, error) {
 	if len(prompt) > MaxPromptBytes {
-		return nil, fmt.Errorf("prompt is %d bytes; the limit is %d (put large data in an input file instead)", len(prompt), MaxPromptBytes)
+		return nil, fmt.Errorf("prompt is %d bytes; the limit is %d (give large data as inputs to a stage with the read tool)", len(prompt), MaxPromptBytes)
 	}
 	args := []string{
 		"-p", "--mode=json", "--no-session", "--no-title",

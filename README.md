@@ -80,9 +80,9 @@ Agent stage keys (`agent: omp`):
 | `agent` | `omp` |
 | `model`, `effort` | omp `--model` and `--thinking` (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `auto`) |
 | `prompt` or `prompt_file` | The instructions. `prompt_file` is resolved relative to the spec's directory |
-| `inputs` | Files from `$STAGEHAND_WORK` copied into the agent's working directory |
+| `inputs` | Files from `$STAGEHAND_WORK` copied into the agent's working directory. A stage with neither `read` nor `grep` gets their text in its prompt instead (see [Agent stages](#agent-stages)) |
 | `output` | Required. File in `$STAGEHAND_WORK` that the **runner** writes from the agent's final answer, which must be JSON |
-| `tools` | Read-only omp tools: `read`, `web_search`, `grep`, `glob`. Left out: `read, web_search`. An empty list (`tools: []`): no tools at all, so the agent sees only its prompt, and the stage takes no `inputs`. `tools:` without a value is an error |
+| `tools` | Read-only omp tools: `read`, `web_search`, `grep`, `glob`. Left out: `read, web_search`. An empty list (`tools: []`): no tools at all, so the agent sees only its prompt. `tools:` without a value is an error |
 | `max_cost` | Required. Usage cap per attempt, in omp's list-price units (USD for API pricing) |
 | `max_calls` | The most model calls one attempt may make, at least 1. Left out: no cap (see [Agent stages](#agent-stages)) |
 | `timeout` | Required for agent stages |
@@ -105,6 +105,14 @@ omp -p --mode=json --no-session --no-skills --no-rules --no-extensions --no-lsp 
   message, accepts either pure JSON or a single fenced block, and writes that as `output`. An
   answer that is not valid JSON fails the stage, and nothing is written. A leftover output from
   an earlier attempt is deleted before the stage starts.
+- **Inputs:** with `read` or `grep`, the agent opens its `inputs` itself. Without either, for example
+  with `tools: []`, the runner puts their text in the prompt, between tags the text cannot forge,
+  and says that it is data.
+  - The files must be UTF-8 text without NUL bytes, and the whole prompt at most 96 KiB. Otherwise
+    the stage fails without a model call.
+  - Every `@` in the text is written as `\u0040`, because omp itself opens each `@path` it finds in
+    a prompt, tools or not. The agent is told so, and in its JSON answer the escape is an `@` again.
+    Your own `prompt` is not changed, so leave `@path` out of it.
 - **Success is read from omp's event stream, not its exit code.** omp exits 0 even when a turn
   fails. A failed turn, a retry omp gave up on, a cut-off answer or a stream with no final
   `agent_end` all fail the stage.
@@ -410,7 +418,7 @@ stages:
   starve events, and a stream of events cannot starve the schedule.
 
 **What a stage sees.** The payload is passed **only as a file**. stagehand never puts event content
-into a command line or an environment value. Shell stages get:
+into a shell command or an environment value. Shell stages get:
 
 | Variable | Value |
 |---|---|
