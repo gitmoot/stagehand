@@ -68,6 +68,7 @@ func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, 
 		var needs []string
 		var limitedUntil *time.Time
 		summary := a.Summary
+		spent := attemptsSpent(stg, attempts)
 		switch a.State {
 		case store.AttemptSucceeded:
 			state = store.StageSucceeded
@@ -83,12 +84,17 @@ func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, 
 			// The retry budget counts attempts since the last resume, less
 			// the ones that only waited out a usage limit and the ones that
 			// started nothing.
-			if !run.CancelRequested && st.Attempts-st.RetryBase-st.LimitWaits-deferredSince(attempts, st.StageID, st.RetryBase) <= stg.Retry {
+			if !run.CancelRequested && !spent && st.Attempts-st.RetryBase-st.LimitWaits-deferredSince(attempts, st.StageID, st.RetryBase) <= stg.Retry {
 				state = store.StagePending
 				e.Log.Info("stage will retry", "run", run.ID, "stage", st.StageID, "attempt", st.Attempts, "summary", a.Summary)
 			}
 		case store.AttemptLimited:
-			state, summary, limitedUntil = e.foldLimited(run, st, a)
+			if spent {
+				// No attempt is left to run after the limit, now or by resume.
+				state, summary = store.StageFailed, fmt.Sprintf("%s (max_attempts %d reached)", a.Summary, stg.AttemptLimit())
+			} else {
+				state, summary, limitedUntil = e.foldLimited(run, st, a)
+			}
 		case store.AttemptDeferred:
 			state, summary, limitedUntil = e.foldDeferred(run, st, a, attempts)
 		default: // interrupted: never retried automatically
@@ -319,6 +325,20 @@ func (e *Engine) foldDeferred(run store.Run, st *store.RunStage, a store.Attempt
 	}
 	e.Log.Info("stage deferred; it tries again later", "run", run.ID, "stage", st.StageID, "attempt", a.Attempt, "until", next, "summary", a.Summary)
 	return store.StagePending, a.Summary, &next
+}
+
+// attemptsSpent reports whether a stage has used up its max_attempts. Every
+// attempt in the run counts, those before a resume too, except the ones that
+// started nothing (deferred).
+func attemptsSpent(stg spec.Stage, attempts []store.Attempt) bool {
+	n := 0
+	for _, a := range attempts {
+		if a.StageID == stg.ID && a.State != store.AttemptDeferred {
+			n++
+		}
+	}
+	limit := stg.AttemptLimit()
+	return limit > 0 && n >= limit
 }
 
 // deferredStreakStart is when the unbroken run of deferred attempts ending

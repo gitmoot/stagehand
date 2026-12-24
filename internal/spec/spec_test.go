@@ -112,6 +112,9 @@ func TestInvalidSpecs(t *testing.T) {
 		{"max_calls zero", "name: p\nstages:\n  - {id: a, agent: omp, prompt: x, output: o.json, max_cost: 1, timeout: 1m, max_calls: 0}\n", "max_calls 0 must be at least 1"},
 		{"max_calls without a value", "name: p\nstages:\n  - {id: a, agent: omp, prompt: x, output: o.json, max_cost: 1, timeout: 1m, max_calls: }\n", "max_calls has no value"},
 		{"max_calls on a shell stage", "name: p\nstages:\n  - {id: a, cmd: 'true', max_calls: 3}\n", "max_calls is only for agent stages"},
+		{"max_attempts zero", "name: p\nstages:\n  - {id: a, agent: omp, prompt: x, output: o.json, max_cost: 1, timeout: 1m, max_attempts: 0}\n", "max_attempts 0 must be at least 1"},
+		{"max_attempts without a value", "name: p\nstages:\n  - {id: a, agent: omp, prompt: x, output: o.json, max_cost: 1, timeout: 1m, max_attempts: }\n", "max_attempts has no value"},
+		{"max_attempts on a shell stage", "name: p\nstages:\n  - {id: a, cmd: 'true', max_attempts: 1}\n", "max_attempts is only for agent stages"},
 		{"ancient anchor", "name: p\nschedule: {interval: 1h, at: '1700-01-01T00:00:00Z'}\nstages:\n  - {id: a, cmd: x}\n", "between 2000"},
 		{"other agent", "name: p\nstages:\n  - {id: a, agent: codex, prompt: x, output: o.json, max_cost: 1, timeout: 1m}\n", "only \"omp\""},
 	}

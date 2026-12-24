@@ -155,6 +155,9 @@ type Stage struct {
 	// MaxCalls caps one attempt's model calls, omp's own retries included.
 	// nil: no cap. See CallLimit.
 	MaxCalls *int `yaml:"max_calls,omitempty"`
+	// MaxAttempts caps the stage's attempts in one run, whatever starts them
+	// (retry, a waited-out usage limit, resume). nil: no cap. See AttemptLimit.
+	MaxAttempts *int `yaml:"max_attempts,omitempty"`
 }
 
 // Kind classifies a validated stage.
@@ -210,6 +213,14 @@ func (s Stage) CallLimit() int {
 	return *s.MaxCalls
 }
 
+// AttemptLimit is MaxAttempts, or 0 when it is left out.
+func (s Stage) AttemptLimit() int {
+	if s.MaxAttempts == nil {
+		return 0
+	}
+	return *s.MaxAttempts
+}
+
 // Load parses, normalizes and validates raw YAML. Unknown keys are errors so a
 // typo fails at add time instead of being ignored.
 func Load(raw []byte) (Spec, error) {
@@ -228,18 +239,20 @@ func Load(raw []byte) (Spec, error) {
 	return s, nil
 }
 
-// refuseBlankLimits rejects a tools, max_calls, max_runs_per_day or user key
-// without a value. Decoded into a Spec it looks like a missing key, which
-// would grant the default tools, any number of calls or runs, or the runner's
-// own rights, where the author meant to set a limit.
+// refuseBlankLimits rejects a tools, max_calls, max_attempts,
+// max_runs_per_day or user key without a value. Decoded into a Spec it looks
+// like a missing key, which would grant the default tools, any number of
+// calls, attempts or runs, or the runner's own rights, where the author meant
+// to set a limit.
 func refuseBlankLimits(raw []byte) error {
 	var doc struct {
 		MaxRunsPerDay yaml.Node `yaml:"max_runs_per_day"`
 		User          yaml.Node `yaml:"user"`
 		Stages        []struct {
-			ID       string    `yaml:"id"`
-			Tools    yaml.Node `yaml:"tools"`
-			MaxCalls yaml.Node `yaml:"max_calls"`
+			ID          string    `yaml:"id"`
+			Tools       yaml.Node `yaml:"tools"`
+			MaxCalls    yaml.Node `yaml:"max_calls"`
+			MaxAttempts yaml.Node `yaml:"max_attempts"`
 		} `yaml:"stages"`
 	}
 	if err := yaml.Unmarshal(raw, &doc); err != nil {
@@ -258,6 +271,9 @@ func refuseBlankLimits(raw []byte) error {
 		}
 		if blank(st.MaxCalls) {
 			return fmt.Errorf("stage %q: max_calls has no value; give a number, or leave max_calls out for no cap", st.ID)
+		}
+		if blank(st.MaxAttempts) {
+			return fmt.Errorf("stage %q: max_attempts has no value; give a number, or leave max_attempts out for no cap", st.ID)
 		}
 	}
 	return nil
@@ -428,6 +444,7 @@ func (st Stage) validate() []error {
 			"model": st.Model != "", "effort": st.Effort != "", "prompt": st.Prompt != "",
 			"prompt_file": st.PromptFile != "", "inputs": len(st.Inputs) > 0, "output": st.Output != "",
 			"tools": st.Tools != nil, "max_cost": st.MaxCost != 0, "max_calls": st.MaxCalls != nil,
+			"max_attempts": st.MaxAttempts != nil,
 		} {
 			if set {
 				add("%s is only for agent stages", key)
@@ -476,6 +493,9 @@ func (st Stage) validateAgent() []error {
 	}
 	if st.MaxCalls != nil && *st.MaxCalls < 1 {
 		add("max_calls %d must be at least 1", *st.MaxCalls)
+	}
+	if st.MaxAttempts != nil && *st.MaxAttempts < 1 {
+		add("max_attempts %d must be at least 1", *st.MaxAttempts)
 	}
 	if st.Effort != "" && !slices.Contains(AgentEfforts, st.Effort) {
 		add("effort %q: use one of %s", st.Effort, strings.Join(AgentEfforts, ", "))

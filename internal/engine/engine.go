@@ -366,6 +366,10 @@ func (e *Engine) Resume(ctx context.Context, runID int64, from string) (pipeline
 		if !reset[st.StageID] {
 			continue
 		}
+		stg, _ := sp.Stage(st.StageID)
+		if attemptsSpent(stg, attempts) {
+			return "", fmt.Errorf("run %d cannot be resumed from %s: stage %q would run again, and its max_attempts %d is reached; start a new run", runID, from, st.StageID, stg.AttemptLimit())
+		}
 		ids = append(ids, st.StageID)
 		resets = append(resets, store.StageReset{
 			StageID: st.StageID,

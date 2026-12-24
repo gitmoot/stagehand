@@ -87,6 +87,7 @@ Agent stage keys (`agent: omp`):
 | `tools` | Read-only omp tools: `read`, `web_search`, `grep`, `glob`. Left out: `read, web_search`. An empty list (`tools: []`): no tools at all, so the agent sees only its prompt. `tools:` without a value is an error |
 | `max_cost` | Required. Usage cap per attempt, in omp's list-price units (USD for API pricing) |
 | `max_calls` | The most model calls one attempt may make, at least 1. Left out: no cap (see [Agent stages](#agent-stages)) |
+| `max_attempts` | The most attempts of the stage in one run, at least 1, whatever starts them. Left out: no cap (see [Agent stages](#agent-stages)) |
 | `timeout` | Required for agent stages |
 
 Agent stages take no `cwd` or `env_keys`: the agent receives no environment and no secrets.
@@ -169,6 +170,15 @@ omp -p --mode=json --no-session --no-skills --no-rules --no-extensions --no-lsp 
     call more than once.
   - It holds per attempt. `retry` and a waited-out usage limit each start a new attempt.
   - It needs the `sandboxd` executor; with `local` such a stage fails without running omp.
+- **Attempt cap:** with `max_attempts: N`, the stage gets at most N attempts in one run. `retry`,
+  a waited-out usage limit, `resume` and an attempt a crash interrupted all count. An attempt
+  whose sandbox was refused, so that omp never started, does not.
+  - When none is left, a failed attempt fails the stage, and so does a usage limit, short or
+    long, in event runs too. The run then ends `failed`, never `skipped`.
+  - `resume` is refused, and changes nothing, if it would run the stage again. Stages after it can
+    still be resumed.
+  - `max_attempts: 1` with `max_calls: 1` lets one model call per run leave the runner. A new run
+    starts at zero; `max_runs_per_day` limits those.
 - **Time limit:** `timeout` applies, and omp also gets `--max-time` set to 90% of the time left,
   so it can report before it is stopped.
 - **Prompt:** the runner adds a short note to the prompt listing the input files and saying the
