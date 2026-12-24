@@ -23,8 +23,8 @@ func TestShowTellsHowFarTheUsageCanBeTrusted121(t *testing.T) {
 		usage *stage.Usage
 		want  string
 	}{
-		"counted":     {&stage.Usage{ModelCalls: &calls, Models: []string{"m-1", "m-2"}}, `{"complete":false,"model_calls":3,"models_called":["m-1","m-2"]}`},
-		"not counted": {&stage.Usage{Models: []string{}}, `{"complete":false,"model_calls":null,"models_called":[]}`},
+		"counted":     {&stage.Usage{ModelCalls: &calls, Models: []string{"m-1", "m-2"}, AnsweredBy: []string{"m-1"}, ProviderRequests: &calls}, `{"complete":false,"model_calls":3,"models_called":["m-1","m-2"],"answered_by":["m-1"],"provider_requests":3}`},
+		"not counted": {&stage.Usage{Models: []string{}, AnsweredBy: []string{}}, `{"complete":false,"model_calls":null,"models_called":[],"answered_by":[],"provider_requests":null}`},
 		"no model":    {nil, ""},
 	} {
 		t.Run(name, func(t *testing.T) {

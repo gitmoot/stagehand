@@ -136,7 +136,7 @@ func (x Executor) Execute(ctx context.Context, job stage.Job) stage.Result {
 	fail := func(format string, args ...any) stage.Result {
 		msg := fmt.Sprintf(format, args...)
 		fmt.Fprintln(logf, "stagehand:", msg)
-		return stage.Result{Outcome: stage.Failed, Summary: msg, Usage: &stage.Usage{Complete: true, ModelCalls: new(int64), Models: []string{}}}
+		return stage.Result{Outcome: stage.Failed, Summary: msg, Usage: &stage.Usage{Complete: true, ModelCalls: new(int64), Models: []string{}, AnsweredBy: []string{}, ProviderRequests: new(int64)}}
 	}
 
 	files := map[string][]byte{}
@@ -192,11 +192,12 @@ func (x Executor) Execute(ctx context.Context, job stage.Job) stage.Result {
 		}
 	}
 	maxCalls, maxOutput := st.CallLimit(), st.OutputLimit()
-	used := &stage.Usage{Models: []string{}}
+	used := &stage.Usage{Models: []string{}, AnsweredBy: []string{}}
 	var calls modelgw.Calls
 	exitCode, runErr := x.Backend.Run(runCtx, Request{
 		Calls: func(c modelgw.Calls) {
 			calls, used.ModelCalls, used.Models = c, &c.Forwarded, append(used.Models, c.Models...)
+			used.AnsweredBy, used.ProviderRequests = append(used.AnsweredBy, c.AnsweredBy...), c.Provider
 		},
 		Files: files, Args: args, Model: st.Model, Track: job.Track, Release: job.Release, Stderr: logf,
 		Pipeline: job.Pipeline, RunID: job.RunID,

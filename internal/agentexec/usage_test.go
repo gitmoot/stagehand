@@ -23,20 +23,21 @@ func TestUsageIsCompleteOnlyWhenEveryCallIsAccounted121(t *testing.T) {
 	unpriced := `{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"{\"ok\":true}"}],"usage":{"input":100,"output":10,"cost":{"total":0}}}}`
 	cut := `{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"stream cut","content":[],"usage":{"input":100,"output":1}}}`
 	for name, c := range map[string]struct {
-		calls []string // the upstream answer to each call: a model, "none" or an error status
+		calls []string // the upstream answer to each call: a model, model/who answered/provider requests, "none" or an error status
 		lines []string
 		want  string
 	}{
-		"every call answered": {[]string{"m-1", "m-1"}, []string{answer, answer, end}, `{"complete":true,"model_calls":2,"models_called":["m-1"]}`},
-		"a call refused":      {[]string{"429", "m-1"}, []string{answer, end}, `{"complete":true,"model_calls":2,"models_called":["m-1"]}`},
-		"a call lost in 502":  {[]string{"502", "m-1"}, []string{answer, end}, `{"complete":false,"model_calls":2,"models_called":["m-1"]}`},
-		"a caller gone":       {[]string{"499", "m-1"}, []string{answer, end}, `{"complete":false,"model_calls":2,"models_called":["m-1"]}`},
-		"no price":            {[]string{"m-1"}, []string{unpriced, end}, `{"complete":false,"model_calls":1,"models_called":["m-1"]}`},
-		"another model too":   {[]string{"m-1", "m-2"}, []string{answer, answer, end}, `{"complete":true,"model_calls":2,"models_called":["m-1","m-2"]}`},
-		"no model named":      {[]string{"none"}, []string{answer, end}, `{"complete":true,"model_calls":1,"models_called":[]}`},
-		"an answer cut off":   {[]string{"m-1", "m-1"}, []string{cut, answer, end}, `{"complete":false,"model_calls":2,"models_called":["m-1"]}`},
-		"no usage stated":     {[]string{"m-1"}, []string{noUsage, end}, `{"complete":false,"model_calls":1,"models_called":["m-1"]}`},
-		"a call by a tool":    {[]string{"m-1", "m-1"}, []string{answer, end}, `{"complete":false,"model_calls":2,"models_called":["m-1"]}`},
+		"every call answered": {[]string{"m-1", "m-1"}, []string{answer, answer, end}, `{"complete":true,"model_calls":2,"models_called":["m-1"],"answered_by":["unknown"],"provider_requests":null}`},
+		"a call refused":      {[]string{"429", "m-1"}, []string{answer, end}, `{"complete":true,"model_calls":2,"models_called":["m-1"],"answered_by":["unknown"],"provider_requests":null}`},
+		"a call lost in 502":  {[]string{"502", "m-1"}, []string{answer, end}, `{"complete":false,"model_calls":2,"models_called":["m-1"],"answered_by":["unknown"],"provider_requests":null}`},
+		"a caller gone":       {[]string{"499", "m-1"}, []string{answer, end}, `{"complete":false,"model_calls":2,"models_called":["m-1"],"answered_by":["unknown"],"provider_requests":null}`},
+		"no price":            {[]string{"m-1"}, []string{unpriced, end}, `{"complete":false,"model_calls":1,"models_called":["m-1"],"answered_by":["unknown"],"provider_requests":null}`},
+		"another model too":   {[]string{"m-1", "m-2"}, []string{answer, answer, end}, `{"complete":true,"model_calls":2,"models_called":["m-1","m-2"],"answered_by":["unknown"],"provider_requests":null}`},
+		"no model named":      {[]string{"none"}, []string{answer, end}, `{"complete":true,"model_calls":1,"models_called":[],"answered_by":["unknown"],"provider_requests":null}`},
+		"an answer cut off":   {[]string{"m-1", "m-1"}, []string{cut, answer, end}, `{"complete":false,"model_calls":2,"models_called":["m-1"],"answered_by":["unknown"],"provider_requests":null}`},
+		"no usage stated":     {[]string{"m-1"}, []string{noUsage, end}, `{"complete":false,"model_calls":1,"models_called":["m-1"],"answered_by":["unknown"],"provider_requests":null}`},
+		"a call by a tool":    {[]string{"m-1", "m-1"}, []string{answer, end}, `{"complete":false,"model_calls":2,"models_called":["m-1"],"answered_by":["unknown"],"provider_requests":null}`},
+		"the provider's say":  {[]string{"m-1/m-9/3", "m-1/m-1/1"}, []string{answer, answer, end}, `{"complete":true,"model_calls":2,"models_called":["m-1"],"answered_by":["m-9","m-1"],"provider_requests":4}`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f, be, addr := newFake(t)
@@ -49,7 +50,12 @@ func TestUsageIsCompleteOnlyWhenEveryCallIsAccounted121(t *testing.T) {
 					status, _ := strconv.Atoi(m)
 					w.WriteHeader(status)
 				default:
-					w.Header().Set("X-Litellm-Model-Id", m)
+					said := strings.Split(m, "/")
+					w.Header().Set("X-Litellm-Model-Id", said[0])
+					if len(said) == 3 {
+						w.Header().Set("X-Omp-Upstream-Model", said[1])
+						w.Header().Set("X-Omp-Upstream-Attempts", said[2])
+					}
 				}
 			}))
 			t.Cleanup(up.Close)
@@ -87,13 +93,13 @@ func TestUsageWithoutACountOrACall121(t *testing.T) {
 	// The local executor sees no calls, so it cannot vouch for the totals.
 	be := &fakeBackend{lines: []string{msg(`{"ok":true}`, 0.1), end}}
 	res := Executor{Backend: be}.Execute(context.Background(), newJob(t, 1))
-	if got, _ := json.Marshal(res.Usage); res.Outcome != stage.Succeeded || string(got) != `{"complete":false,"model_calls":null,"models_called":[]}` {
+	if got, _ := json.Marshal(res.Usage); res.Outcome != stage.Succeeded || string(got) != `{"complete":false,"model_calls":null,"models_called":[],"answered_by":[],"provider_requests":null}` {
 		t.Errorf("uncounted: %s, usage %s", res.Outcome, got)
 	}
 	job := newJob(t, 1)
 	job.Stage.Inputs = []string{"missing.json"}
 	res = Executor{Backend: &fakeBackend{}}.Execute(context.Background(), job)
-	if got, _ := json.Marshal(res.Usage); string(got) != `{"complete":true,"model_calls":0,"models_called":[]}` {
+	if got, _ := json.Marshal(res.Usage); string(got) != `{"complete":true,"model_calls":0,"models_called":[],"answered_by":[],"provider_requests":0}` {
 		t.Errorf("failed before omp: usage %s", got)
 	}
 	// Nor was one made when the run gateway cannot open.
@@ -104,7 +110,7 @@ func TestUsageWithoutACountOrACall121(t *testing.T) {
 	}
 	defer ln.Close()
 	res = Executor{Backend: sb}.Execute(context.Background(), newJob(t, 1))
-	if got, _ := json.Marshal(res.Usage); res.Outcome != stage.Failed || string(got) != `{"complete":true,"model_calls":0,"models_called":[]}` {
+	if got, _ := json.Marshal(res.Usage); res.Outcome != stage.Failed || string(got) != `{"complete":true,"model_calls":0,"models_called":[],"answered_by":[],"provider_requests":0}` {
 		t.Errorf("%s (%s), gateway port taken: usage %s", res.Outcome, res.Summary, got)
 	}
 }

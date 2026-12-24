@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"mime"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -202,14 +203,102 @@ type session struct {
 	ctx    context.Context // cancelled when the session closes
 	cancel context.CancelFunc
 
-	mu      sync.Mutex
-	refused int64
-	models  []string
+	mu       sync.Mutex
+	refused  int64
+	models   []string
+	settled  int64    // calls that said who answered, or that nobody did
+	names    []string // see Calls.AnsweredBy
+	counted  int64    // calls that said how many requests the provider got
+	provider int64    // the sum of those requests
 }
 
 // headerModel is where omp's auth-gateway names the model it called. The
 // answer's own model field repeats the one that was asked for.
 const headerModel = "X-Litellm-Model-Id"
+
+// Since jerryfane/oh-my-pi#61 omp's auth-gateway also says, for a Messages
+// call, which model the provider named and how many requests the provider got:
+// in these headers, or for a stream in one comment line before its last event.
+const (
+	headerUpstreamModel    = "X-Omp-Upstream-Model"
+	headerUpstreamModels   = "X-Omp-Upstream-Models" // a JSON list, only if there are several
+	headerUpstreamAttempts = "X-Omp-Upstream-Attempts"
+	upstreamComment        = ": omp-upstream "
+	maxUpstreamComment     = 4096
+	modelUnknown           = "unknown"
+)
+
+// upstreamReport is what the auth-gateway says about one call.
+type upstreamReport struct {
+	Model    string   `json:"model"`
+	Models   []string `json:"models"`
+	Attempts *int64   `json:"attempts"`
+}
+
+func headerUpstream(h http.Header) (u upstreamReport) {
+	u.Model = h.Get(headerUpstreamModel)
+	_ = json.Unmarshal([]byte(h.Get(headerUpstreamModels)), &u.Models)
+	if n, err := strconv.ParseInt(h.Get(headerUpstreamAttempts), 10, 64); err == nil {
+		u.Attempts = &n
+	}
+	return u
+}
+
+// settle records u for one call; the caller holds s.mu. answered: the call has
+// an answer, so a model gave it even if u does not name one.
+func (s *session) settle(u upstreamReport, answered bool) {
+	s.settled++
+	if u.Attempts != nil && *u.Attempts > 0 {
+		s.counted++
+		s.provider += *u.Attempts
+	}
+	if u.Model != "" {
+		s.name(u.Model)
+	} else if answered && len(u.Models) == 0 {
+		s.name(modelUnknown)
+	}
+	for _, m := range u.Models {
+		s.name(m)
+	}
+}
+
+func (s *session) name(m string) {
+	if !slices.Contains(s.names, m) {
+		s.names = append(s.names, m)
+	}
+}
+
+// commentReader passes a stream through unchanged and hands the first
+// upstreamComment line to found.
+type commentReader struct {
+	io.ReadCloser
+	found func(upstreamReport)
+	line  []byte // the current line's start, while it can be the comment
+	skip  bool   // the current line is not the comment
+}
+
+func (c *commentReader) Read(p []byte) (int, error) {
+	n, err := c.ReadCloser.Read(p)
+	for b := p[:n]; len(b) > 0 && c.found != nil; {
+		part, rest, end := bytes.Cut(b, []byte("\n"))
+		b = rest
+		if !c.skip {
+			c.line = append(c.line, part[:min(len(part), maxUpstreamComment-len(c.line))]...)
+			k := min(len(c.line), len(upstreamComment))
+			c.skip = string(c.line[:k]) != upstreamComment[:k]
+		}
+		if !end {
+			break
+		}
+		var u upstreamReport
+		if !c.skip && len(c.line) > len(upstreamComment) && json.Unmarshal(c.line[len(upstreamComment):], &u) == nil {
+			c.found(u)
+			c.found = nil
+		}
+		c.line, c.skip = c.line[:0], false
+	}
+	return n, err
+}
 
 // answered notes what a forwarded call's response says about it.
 func (s *session) answered(resp *http.Response) error {
@@ -218,6 +307,17 @@ func (s *session) answered(resp *http.Response) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if u := headerUpstream(resp.Header); resp.StatusCode >= 400 {
+		s.settle(u, false)
+	} else if media, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type")); media != "text/event-stream" {
+		s.settle(u, true)
+	} else {
+		resp.Body = &commentReader{ReadCloser: resp.Body, found: func(u upstreamReport) {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			s.settle(u, true)
+		}}
+	}
 	if resp.StatusCode >= 400 {
 		// A 4xx says the call was refused. A 5xx, or a 499 for a caller that
 		// went away, can also end a call the provider had started to answer.
@@ -447,6 +547,12 @@ type Calls struct {
 	Forwarded int64
 	Refused   int64    // of those, answered with a 4xx: the call never ran
 	Models    []string // the models called, in order of first use, as omp's auth-gateway names them
+	// AnsweredBy are the models the provider named, in order of first answer.
+	// modelUnknown stands for a call that has not said who answered it.
+	AnsweredBy []string
+	// Provider is how many requests the provider got for the calls, those
+	// repeated by omp's auth-gateway included; nil if a call has not said.
+	Provider *int64
 }
 
 // Calls is what the session saw so far. After Close a request that was still
@@ -454,7 +560,14 @@ type Calls struct {
 func (s *Session) Calls() Calls {
 	s.s.mu.Lock()
 	defer s.s.mu.Unlock()
-	return Calls{Forwarded: s.s.served.Load(), Refused: s.s.refused, Models: slices.Clone(s.s.models)}
+	c := Calls{Forwarded: s.s.served.Load(), Refused: s.s.refused, Models: slices.Clone(s.s.models), AnsweredBy: slices.Clone(s.s.names)}
+	if s.s.settled < c.Forwarded && !slices.Contains(c.AnsweredBy, modelUnknown) {
+		c.AnsweredBy = append(c.AnsweredBy, modelUnknown)
+	}
+	if n := s.s.provider; s.s.counted == c.Forwarded {
+		c.Provider = &n
+	}
+	return c
 }
 
 // Close revokes the token at once, cuts its in-flight requests, and
