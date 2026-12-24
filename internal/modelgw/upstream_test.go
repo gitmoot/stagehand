@@ -46,7 +46,10 @@ func TestCallsSayWhoAnswered148(t *testing.T) {
 		"stream cut before it":     {[]answer{{200, stream, said(`{"model":"m-1","attempts":1}`)}, {200, stream, sseStart}}, []string{"m-1", "unknown"}, nil},
 		"comment cut off":          {[]answer{{200, stream, sseStart + `: omp-upstream {"model":"m-1","attempts":1}`}}, []string{"unknown"}, nil},
 		"a refusal, then ok":       {[]answer{{429, map[string]string{"X-Omp-Upstream-Attempts": "1"}, "{}"}, {200, stream, said(`{"model":"m-1","attempts":1}`)}}, []string{"m-1"}, n(2)},
-		"an error without a count": {[]answer{{502, nil, "{}"}, {200, stream, said(`{"model":"m-1","attempts":1}`)}}, []string{"m-1"}, nil},
+		"an error without a count": {[]answer{{502, nil, "{}"}, {200, stream, said(`{"model":"m-1","attempts":1}`)}}, []string{"m-1", "unknown"}, nil},
+		"a 5xx that names nobody":  {[]answer{{502, map[string]string{"X-Omp-Upstream-Attempts": "1"}, "{}"}, {200, stream, said(`{"model":"m-1","attempts":1}`)}}, []string{"m-1", "unknown"}, n(2)},
+		"a 499 that names nobody":  {[]answer{{499, map[string]string{"X-Omp-Upstream-Attempts": "1"}, "{}"}}, []string{"unknown"}, n(1)},
+		"a 5xx that names one":     {[]answer{{500, map[string]string{"X-Omp-Upstream-Model": "m-1", "X-Omp-Upstream-Attempts": "1"}, "{}"}}, []string{"m-1"}, n(1)},
 		"counts that are none":     {[]answer{{200, map[string]string{"X-Omp-Upstream-Model": "m-1", "X-Omp-Upstream-Attempts": "0"}, "{}"}, {200, stream, said(`{"model":"m-1","attempts":-1}`)}}, []string{"m-1"}, nil},
 		"the text says it":         {[]answer{{200, stream, "data: {\"text\":\"\\n: omp-upstream {}\"}\n\ndata: : omp-upstream {\"model\":\"m-9\",\"attempts\":9}\n\n" + said(`{"model":"m-1","attempts":1}`)}}, []string{"m-1"}, n(1)},
 		"only the first counts":    {[]answer{{200, stream, said(`{"model":"m-1","attempts":1}`) + said(`{"model":"m-9","attempts":9}`)}}, []string{"m-1"}, n(1)},
@@ -75,8 +78,8 @@ func TestCallsSayWhoAnswered148(t *testing.T) {
 				}
 			}
 			got := s.Calls()
-			if !slices.Equal(got.AnsweredBy, c.by) || !reflect.DeepEqual(got.Provider, c.requests) {
-				t.Errorf("answered by %q, provider requests %v; want %q, %v", got.AnsweredBy, deref(got.Provider), c.by, deref(c.requests))
+			if requests := got.ProviderRequests(); !slices.Equal(got.AnsweredBy, c.by) || !reflect.DeepEqual(requests, c.requests) {
+				t.Errorf("answered by %q, provider requests %v; want %q, %v", got.AnsweredBy, deref(requests), c.by, deref(c.requests))
 			}
 		})
 	}

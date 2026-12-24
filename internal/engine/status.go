@@ -65,8 +65,8 @@ type RunSummary struct {
 	Event *EventRef `json:"event,omitempty"`
 	// FilesDeletedAt: the run's files and payload were deleted (retention).
 	FilesDeletedAt *time.Time `json:"files_deleted_at,omitempty"`
-	// LimitedUntil: a usage limit skipped the run, or ended the last attempt
-	// max_attempts allows; it lasts until then.
+	// LimitedUntil: a usage limit skipped the run or ended a stage of it; it
+	// lasts until then.
 	LimitedUntil *time.Time `json:"limited_until,omitempty"`
 }
 

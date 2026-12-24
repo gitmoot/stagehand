@@ -162,7 +162,7 @@ omp -p --mode=json --no-session --no-skills --no-rules --no-extensions --no-lsp 
   - `models_called`: the models omp's auth-gateway says it called, empty when it does not say. This
     repeats the model that was asked for; `answered_by` says who answered.
   - `answered_by`: the models the provider named in its answers. `unknown` is in the list when a call
-    did not say, for example because its answer was cut off.
+    did not say, for example because its answer was cut off or it ended with a 5xx.
   - `provider_requests`: how many requests the provider got for these calls, the ones omp's
     auth-gateway repeated by itself included; `null` when a call did not say.
   - Both come from omp's auth-gateway, and only for Anthropic models, from the build with
@@ -412,6 +412,7 @@ Unit files and an example config are in [`deploy/`](deploy/).
     run is not resumable: the pipeline's next slot runs as usual. Scheduled slots that come due
     before the limit ends are recorded as `skipped` at once, without running any stage (shell
     stages included), for pipelines with an agent stage. `run` and events start runs as usual.
+    This also holds after the run was cancelled, or resumed and ended otherwise.
   - **Event runs** never end `skipped`: a long limit blocks the stage (`usage limit until <time>;
     resume after it`), so the run stays resumable, since the event is not delivered again.
   - `run --wait`, `resume --wait` and `trigger --wait` exit **75** (EX_TEMPFAIL) for a skipped
