@@ -165,30 +165,34 @@ type Limit struct {
 const maxCall = 64 << 20
 
 // overOutput says why r may ask for more than limit output tokens, or "". It
-// reads the body and puts it back.
-func overOutput(w http.ResponseWriter, r *http.Request, limit int64) string {
+// reads the body and puts it back. err: the body never arrived whole, so
+// there is no call to judge or to send.
+func overOutput(w http.ResponseWriter, r *http.Request, limit int64) (why string, err error) {
 	if r.URL.Path != "/v1/messages" || r.Header.Get("Content-Encoding") != "" {
-		return "a call whose max_tokens the runner cannot read (" + r.URL.Path + ")"
+		return "a call whose max_tokens the runner cannot read (" + r.URL.Path + ")", nil
 	}
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxCall))
+	if large := (*http.MaxBytesError)(nil); errors.As(err, &large) {
+		return fmt.Sprintf("a call of more than %d bytes", large.Limit), nil
+	}
 	if err != nil {
-		return "a call the runner could not read: " + err.Error()
+		return "", err
 	}
 	r.Body, r.ContentLength, r.TransferEncoding = io.NopCloser(bytes.NewReader(raw)), int64(len(raw)), nil
 	// A map, not a struct: encoding/json would let "MAX_TOKENS" set a field,
 	// while the provider reads only the exact name.
 	var body map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &body); err != nil {
-		return "a call that is not a JSON object"
+		return "a call that is not a JSON object", nil
 	}
 	var asked *int64
 	if err := json.Unmarshal(body["max_tokens"], &asked); err != nil || asked == nil {
-		return "a call without a whole number as max_tokens"
+		return "a call without a whole number as max_tokens", nil
 	}
 	if *asked > limit {
-		return fmt.Sprintf("%d output tokens", *asked)
+		return fmt.Sprintf("%d output tokens", *asked), nil
 	}
-	return ""
+	return "", nil
 }
 
 type session struct {
@@ -330,7 +334,12 @@ func (g *Gateway) bind() error {
 			}
 			if callsModel(r) {
 				if s.limit.Output > 0 {
-					if why := overOutput(w, r, s.limit.Output); why != "" {
+					why, err := overOutput(w, r, s.limit.Output)
+					if err != nil {
+						http.Error(w, "the call broke off", http.StatusBadRequest)
+						return
+					}
+					if why != "" {
 						s.limit.OverOutput(why)
 						http.Error(w, "output limit: "+why, http.StatusBadRequest)
 						return

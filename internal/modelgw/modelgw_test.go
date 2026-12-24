@@ -682,3 +682,51 @@ func TestGatewayForwardsNoCallOverTheOutputLimit139(t *testing.T) {
 		try(p, "", fmt.Sprintf(`{"system": %s,%s"max_tokens":%d}`, text, strings.Repeat(" ", rnd.IntN(3)), n), n <= limit)
 	}
 }
+
+// A call that breaks off while it is sent breaks no limit: the session's
+// other calls go on (#139). One too large to check does.
+func TestGatewayOutputLimitAndUnreadBodies139(t *testing.T) {
+	var forwarded atomic.Int64
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { forwarded.Add(1) }))
+	defer up.Close()
+	addr := freeAddr(t)
+	g := newGateway(t, addr, up.URL)
+	token, _ := NewToken()
+	over := make(chan string, 2)
+	s, err := g.Open(token, testID, Limit{Output: 10, OverOutput: func(why string) { over <- why }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	fmt.Fprintf(conn, "POST /v1/messages HTTP/1.1\r\nHost: x\r\nX-Api-Key: %s\r\nContent-Length: 100\r\n\r\n{\"max_tokens\": 5", token)
+	conn.(*net.TCPConn).CloseWrite()
+	if _, err := io.ReadAll(conn); err != nil { // until the gateway is done with it
+		t.Fatal(err)
+	}
+	if len(over) != 0 || forwarded.Load() != 0 || s.Requests() != 0 {
+		t.Errorf("a broken upload: %d reported, %d forwarded, %d counted; want none", len(over), forwarded.Load(), s.Requests())
+	}
+
+	req, _ := http.NewRequest("POST", "http://"+addr+"/v1/messages", io.MultiReader(strings.NewReader(`{"max_tokens": 5`), strings.NewReader(strings.Repeat(" ", maxCall)), strings.NewReader("}")))
+	req.Header.Set("X-Api-Key", token)
+	if resp, err := http.DefaultClient.Do(req); err == nil { // the gateway may hang up before it has read it all
+		resp.Body.Close()
+	}
+	select {
+	case why := <-over:
+		if !strings.Contains(why, "more than") {
+			t.Errorf("reported %q", why)
+		}
+	case <-time.After(10 * time.Second):
+		t.Error("a call too large to check was not reported")
+	}
+	if forwarded.Load() != 0 {
+		t.Error("a call too large to check was sent")
+	}
+}

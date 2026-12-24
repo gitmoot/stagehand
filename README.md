@@ -88,7 +88,7 @@ Agent stage keys (`agent: omp`):
 | `max_cost` | Required. Usage cap per attempt, in omp's list-price units (USD for API pricing) |
 | `max_calls` | The most model calls one attempt may make, at least 1. Left out: no cap (see [Agent stages](#agent-stages)) |
 | `max_attempts` | The most attempts of the stage in one run, at least 1, whatever starts them. Left out: no cap (see [Agent stages](#agent-stages)) |
-| `max_output_tokens` | The most output tokens one model call may ask for, thinking included, at least 1. Only with `model: anthropic/<model>`. Left out: omp's own value, 128,000 for current Claude models (see [Agent stages](#agent-stages)) |
+| `max_output_tokens` | The most output tokens one model call may ask for when it leaves the runner, at least 1; the omp auth-gateway adds an allowance for thinking. Only with `model: anthropic/<model>`. Left out: omp's own value, 128,000 for current Claude models (see [Agent stages](#agent-stages)) |
 | `system_prompt` | Replaces omp's general coding-assistant text in front of the prompt. Left out: omp's text stays (see [Agent stages](#agent-stages)) |
 | `timeout` | Required for agent stages |
 
@@ -184,7 +184,10 @@ omp -p --mode=json --no-session --no-skills --no-rules --no-extensions --no-lsp 
 - **Output limit:** with `max_output_tokens: N`, omp asks the model for at most N tokens per call, and
   the run gateway reads every call before it sends it. A call without `max_tokens`, with a higher one,
   or in a form it cannot read is not sent, and the stage fails with `over max_output_tokens`.
-  - It counts thinking too. An answer the limit cuts off fails the stage.
+  - **The provider is asked for more than N.** The omp auth-gateway (19.8.7) adds an allowance for
+    thinking to every call with thinking on: 4,096 tokens at effort `low`, 8,192 at `medium`, 16,384 at
+    `high`, 32,768 at `xhigh` and `max`. Thinking and answer share the sum.
+  - An answer that is cut off fails the stage.
   - It holds per call; `max_calls` limits their number.
   - It needs an `anthropic/<model>` model: the ChatGPT subscription (`openai-codex`) takes no output
     limit. It also needs the `sandboxd` executor; with `local` such a stage fails without running omp.
