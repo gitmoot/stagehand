@@ -433,7 +433,7 @@ type Run struct {
 	FilesDeletedAt *time.Time
 	// LimitedUntil is set on a run that a provider's usage limit skipped, or
 	// one of whose stages it ended: the limit lasts until then. A resumed run
-	// keeps it until it ends again, and then only if it is still in force.
+	// keeps it only until it ends again.
 	LimitedUntil *time.Time
 }
 
@@ -802,15 +802,10 @@ func (s *Store) RunSlots(ctx context.Context, pipeline string) (running, schedul
 
 // FinishRun records a run's terminal state. until is when the usage limit
 // that ended a stage of it lasts to, or nil: the pipeline's slots before then
-// are skipped. A later limit the run has from before a resume stays if it is
-// still in force.
+// are skipped.
 func (s *Store) FinishRun(ctx context.Context, id int64, state, haltStage, haltReason string, until *time.Time, at time.Time) error {
-	over := fmtLimitTime(at) // an older limit up to here says nothing any more
-	if until != nil && until.After(at) {
-		over = fmtLimitTime(*until)
-	}
-	res, err := s.db.ExecContext(ctx, `UPDATE runs SET state=?, halt_stage=?, halt_reason=?, limited_until=CASE WHEN limited_until > ? THEN limited_until ELSE ? END, finished_at=? WHERE id=? AND state=?`,
-		state, haltStage, haltReason, over, fmtLimitTimePtr(until), fmtTime(at), id, RunRunning)
+	res, err := s.db.ExecContext(ctx, `UPDATE runs SET state=?, halt_stage=?, halt_reason=?, limited_until=?, finished_at=? WHERE id=? AND state=?`,
+		state, haltStage, haltReason, fmtLimitTimePtr(until), fmtTime(at), id, RunRunning)
 	return expectOne(res, err, fmt.Sprintf("running run %d", id))
 }
 

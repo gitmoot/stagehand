@@ -412,7 +412,8 @@ Unit files and an example config are in [`deploy/`](deploy/).
     run is not resumable: the pipeline's next slot runs as usual. Scheduled slots that come due
     before the limit ends are recorded as `skipped` at once, without running any stage (shell
     stages included), for pipelines with an agent stage. `run` and events start runs as usual.
-    This also holds after the run was cancelled, or resumed and ended otherwise.
+    This also holds when the run was cancelled, or was resumed without running the limited stage
+    again.
   - **Event runs** never end `skipped`: a long limit blocks the stage (`usage limit until <time>;
     resume after it`), so the run stays resumable, since the event is not delivered again.
   - `run --wait`, `resume --wait` and `trigger --wait` exit **75** (EX_TEMPFAIL) for a skipped

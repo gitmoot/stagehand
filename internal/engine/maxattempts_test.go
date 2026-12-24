@@ -238,7 +238,7 @@ func TestStaleResumeIsRefused145(t *testing.T) {
 }
 
 // The run records the latest limit that ended a stage of it, whichever way
-// the stage ended, and drops it when a resume ends after it is over.
+// the stage ended, and drops it when a resume ran the stage again without one.
 func TestRunKeepsTheLatestLimitOnly145(t *testing.T) {
 	ctx := context.Background()
 	h := newLimitHarness(t, map[string][]string{"r": {"limit-short", "fail"}, "u": {"limit-long", "ok"}})
@@ -261,7 +261,6 @@ func TestRunKeepsTheLatestLimitOnly145(t *testing.T) {
 	if d := h.runToEnd(id); d.State != store.RunFailed || d.LimitedUntil == nil {
 		t.Fatalf("run %s, limit %v; want failed with the limit", d.State, d.LimitedUntil)
 	}
-	h.now = h.now.Add(6 * time.Hour)
 	if _, err := h.eng.Resume(ctx, id, "b"); err != nil {
 		t.Fatal(err)
 	}
@@ -270,7 +269,8 @@ func TestRunKeepsTheLatestLimitOnly145(t *testing.T) {
 	}
 }
 
-// A cancelled run keeps the limit that had ended one of its stages.
+// A cancelled run keeps the latest limit that had stopped one of its stages,
+// also one that a stage was still waiting out.
 func TestCancelledRunKeepsTheLimit149(t *testing.T) {
 	ctx := context.Background()
 	h := newLimitHarness(t, map[string][]string{"r": {"limit-short"}, "u": {"limit-long"}})
@@ -283,6 +283,17 @@ func TestCancelledRunKeepsTheLimit149(t *testing.T) {
 	d := h.runToEnd(id)
 	if u := stageOf(t, d, "u").LimitedUntil; d.State != store.RunCancelled || u == nil || d.LimitedUntil == nil || !d.LimitedUntil.Equal(*u) {
 		t.Errorf("run %s, limit %v; want cancelled with u's limit %v", d.State, d.LimitedUntil, u)
+	}
+
+	h = newLimitHarness(t, map[string][]string{"r": {"limit-short"}})
+	h.add("name: q\nstages:\n"+agentStage("r", ""), false)
+	id = h.start("q")
+	h.untilWaiting(id, "r")
+	if err := h.eng.Cancel(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if d := h.runToEnd(id); d.State != store.RunCancelled || d.LimitedUntil == nil {
+		t.Errorf("run %s, limit %v; want cancelled with the limit r waited out", d.State, d.LimitedUntil)
 	}
 }
 
