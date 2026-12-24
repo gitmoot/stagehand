@@ -177,8 +177,8 @@ omp -p --mode=json --no-session --no-skills --no-rules --no-extensions --no-lsp 
     long, in event runs too. The run then ends `failed`, never `skipped`.
   - `resume` is refused, and changes nothing, if it would run the stage again. Stages after it can
     still be resumed.
-  - `max_attempts: 1` with `max_calls: 1` lets one model call per run leave the runner. A new run
-    starts at zero; `max_runs_per_day` limits those.
+  - `max_attempts: 1` with `max_calls: 1` lets one model call of the stage leave the runner in a
+    run. A new run starts at zero; `max_runs_per_day` limits those.
 - **Time limit:** `timeout` applies, and omp also gets `--max-time` set to 90% of the time left,
   so it can report before it is stopped.
 - **Prompt:** the runner adds a short note to the prompt listing the input files and saying the
