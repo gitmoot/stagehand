@@ -44,8 +44,9 @@ func TestMaxAttemptsOneIsOneAttempt137(t *testing.T) {
 				if step == "blocked" {
 					want = store.RunBlocked
 				}
-				if d.State != want || d.HaltStage != "r" || d.LimitedUntil != nil {
-					t.Fatalf("run %s at %q (%s), limited until %v; want %s at r", d.State, d.HaltStage, d.HaltReason, d.LimitedUntil, want)
+				recorded := strings.HasPrefix(step, "limit") && !event // for the slots of a schedule
+				if d.State != want || d.HaltStage != "r" || (d.LimitedUntil != nil) != recorded {
+					t.Fatalf("run %s at %q (%s), limited until %v; want %s at r, limit recorded: %v", d.State, d.HaltStage, d.HaltReason, d.LimitedUntil, want, recorded)
 				}
 				if strings.HasPrefix(step, "limit") && !(strings.Contains(d.HaltReason, "usage limit") && strings.Contains(d.HaltReason, "max_attempts 1 reached")) {
 					t.Errorf("halt reason %q names neither the limit nor the cap", d.HaltReason)
@@ -201,4 +202,88 @@ func (h *harness) startsOf(t *testing.T, retry, limit, resumes int, script []str
 		t.Fatal(err)
 	}
 	return len(slices.DeleteFunc(attempts, func(a store.Attempt) bool { return a.State == store.AttemptDeferred }))
+}
+
+// The cap holds where attempts start, not only in Resume's check: a second
+// resume can pass that check on attempts it read before the first one's ran.
+// Its write then sets the spent stage back to pending, as here.
+func TestMaxAttemptsHoldsPastAStaleResume137(t *testing.T) {
+	for _, onFail := range []string{"", ", on_fail: continue"} {
+		h := newLimitHarness(t, map[string][]string{"r": {"fail", "ok"}, "d": {"fail", "ok"}})
+		h.add("name: p\nstages:\n"+agentStage("r", ", max_attempts: 1"+onFail)+"  - {id: d, cmd: x, needs: [r]}\n", false)
+		id := h.start("p")
+		h.runToEnd(id)
+		if err := h.eng.Store.ResumeRun(context.Background(), id, []store.StageReset{{StageID: "r"}, {StageID: "d"}}, h.now); err != nil {
+			t.Fatal(err)
+		}
+		d := h.runToEnd(id)
+		if n := h.ex.callCount("r"); n != 1 {
+			t.Errorf("%q: r ran %d times, want 1", onFail, n)
+		}
+		want := store.RunFailed
+		if onFail != "" {
+			want = store.RunSucceeded // d's second attempt
+		}
+		if d.State != want || want == store.RunFailed && d.HaltReason != "failed: max_attempts 1 reached" {
+			t.Errorf("%q: run %s (%s), want %s", onFail, d.State, d.HaltReason, want)
+		}
+	}
+}
+
+// A spent stage does not stand in the way of a resume that skips it: the
+// decision that it is not needed is kept, and only --from ran it.
+func TestMaxAttemptsLetsASpentStageBeSkippedAgain137(t *testing.T) {
+	ctx := context.Background()
+	h := newLimitHarness(t, map[string][]string{"sel": {"skip:opt"}, "ver": {"fail", "ok"}, "opt": {"fail", "ok"}})
+	h.add("name: p\nstages:\n  - {id: sel, cmd: x}\n  - {id: ver, cmd: x, needs: [sel]}\n"+
+		agentStage("opt", ", needs: [ver], max_attempts: 1")+"  - {id: pub, cmd: x, needs: [opt]}\n", false)
+	id := h.start("p")
+	h.runToEnd(id)
+	if _, err := h.eng.Resume(ctx, id, "opt"); err != nil {
+		t.Fatal(err)
+	}
+	if d := h.runToEnd(id); d.HaltStage != "opt" || h.ex.callCount("opt") != 1 {
+		t.Fatalf("halted at %q, opt ran %d times; want opt, 1", d.HaltStage, h.ex.callCount("opt"))
+	}
+	for _, from := range []string{"", "opt", "sel"} {
+		if _, err := h.eng.Resume(ctx, id, from); err == nil {
+			t.Fatalf("resume from %q accepted; opt would or could run again", from)
+		}
+	}
+	if _, err := h.eng.Resume(ctx, id, "ver"); err != nil {
+		t.Fatal(err)
+	}
+	if d := h.runToEnd(id); d.State != store.RunSucceeded || h.ex.callCount("opt") != 1 || h.ex.callCount("pub") != 1 {
+		t.Errorf("run %s (%s), opt ran %d times, pub %d; want succeeded, 1, 1", d.State, d.HaltReason, h.ex.callCount("opt"), h.ex.callCount("pub"))
+	}
+}
+
+// A limit that ends a capped stage's last attempt still holds back the
+// schedule: no slot runs until it ends, and the next one after it does.
+func TestMaxAttemptsKeepsTheLimitForTheSchedule137(t *testing.T) {
+	ctx := context.Background()
+	h := newLimitHarness(t, map[string][]string{"r": {"limit-long", "ok"}})
+	h.add("name: p\nschedule: {interval: 1h}\nstages:\n"+agentStage("r", ", max_attempts: 1"), true)
+	fire := func() RunDetail {
+		t.Helper()
+		if err := h.eng.schedule(ctx); err != nil {
+			t.Fatal(err)
+		}
+		runs, err := h.eng.Runs(ctx, "p", 1)
+		if err != nil || len(runs) != 1 {
+			t.Fatalf("runs %v, %v", runs, err)
+		}
+		return h.runToEnd(runs[0].ID)
+	}
+	if d := fire(); d.State != store.RunFailed {
+		t.Fatalf("first slot %s, want failed", d.State)
+	}
+	h.now = h.now.Add(time.Hour)
+	if d := fire(); d.State != store.RunSkipped || h.ex.callCount("r") != 1 {
+		t.Errorf("slot during the limit %s, r ran %d times; want skipped, 1", d.State, h.ex.callCount("r"))
+	}
+	h.now = h.now.Add(5 * time.Hour)
+	if d := fire(); d.State != store.RunSucceeded {
+		t.Errorf("slot after the limit %s (%s), want succeeded", d.State, d.HaltReason)
+	}
 }
