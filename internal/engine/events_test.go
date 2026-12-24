@@ -274,7 +274,7 @@ func TestWaitingKeepsHonouringCancelForStagesItStarted(t *testing.T) {
 		done <- h.eng.Loop(ctx, LoopOptions{Events: true, Pipeline: "ev", EventsThrough: res.Event.ID, Done: h.eventSettled(res.Event.ID)})
 	}()
 	h.awaitStart(ctx, done, "the oldest run's stage")
-	if err := h.eng.Store.FinishRun(ctx, newer, store.RunFailed, "", "settled elsewhere", h.now); err != nil {
+	if err := h.eng.Store.FinishRun(ctx, newer, store.RunFailed, "", "settled elsewhere", nil, h.now); err != nil {
 		t.Fatal(err)
 	}
 	h.awaitStart(ctx, done, "the awaited run's stage in the freed slot")
@@ -708,7 +708,7 @@ func TestMaxRunningKeepsSchedulesCoalescedBesideEventRuns(t *testing.T) {
 		t.Fatalf("status %+v; want 3/3 running, 2 queued", ps)
 	}
 	sched, _ := h.eng.Store.ActiveRunIDs(ctx, "ev") // the scheduled run is the oldest
-	if err := h.eng.Store.FinishRun(ctx, sched[0], store.RunSucceeded, "", "", h.now); err != nil {
+	if err := h.eng.Store.FinishRun(ctx, sched[0], store.RunSucceeded, "", "", nil, h.now); err != nil {
 		t.Fatal(err)
 	}
 	// The schedule became due before the queued events arrived: it goes first.
@@ -1150,7 +1150,7 @@ func TestDueScheduleDoesNotStarveQueuedEvents(t *testing.T) {
 			t.Fatal(err)
 		}
 		runs, _ := h.eng.Runs(ctx, "ev", 10)
-		h.eng.Store.FinishRun(ctx, runs[0].ID, store.RunSucceeded, "", "", h.now)
+		h.eng.Store.FinishRun(ctx, runs[0].ID, store.RunSucceeded, "", "", nil, h.now)
 		h.now = h.now.Add(2 * time.Minute) // longer than the interval
 	}
 	evs, _ := h.eng.Store.ListEvents(ctx, "ev", store.EventQueued, 10)

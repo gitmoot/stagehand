@@ -25,7 +25,7 @@ import (
 func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, error) {
 	sp, err := spec.Load(run.SpecYAML)
 	if err != nil {
-		return false, e.Store.FinishRun(ctx, run.ID, store.RunFailed, "", "stored spec no longer loads: "+err.Error(), e.now())
+		return false, e.Store.FinishRun(ctx, run.ID, store.RunFailed, "", "stored spec no longer loads: "+err.Error(), nil, e.now())
 	}
 	stages, err := e.Store.ListStages(ctx, run.ID)
 	if err != nil {
@@ -128,7 +128,7 @@ func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, 
 			}
 		}
 		e.Log.Info("run cancelled", "run", run.ID)
-		return false, e.Store.FinishRun(ctx, run.ID, store.RunCancelled, "", errCancelled.Error(), e.now())
+		return false, e.Store.FinishRun(ctx, run.ID, store.RunCancelled, "", errCancelled.Error(), nil, e.now())
 	}
 
 	// A retained skip list (#70) that no longer passes the checks it passed
@@ -169,25 +169,6 @@ func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, 
 			}
 			state[stg.ID] = store.StageSucceeded
 		}
-	}
-
-	// max_attempts holds here, whatever set the stage back to pending: Resume
-	// refuses a spent stage, but on attempts it read before its write.
-	capped := false
-	for i := range stages {
-		st := &stages[i]
-		stg, ok := sp.Stage(st.StageID)
-		if !ok || st.State != store.StagePending || !needsMet(stg.Needs, state, passed) || held[st.StageID] || !attemptsSpent(stg, *st, attempts) {
-			continue
-		}
-		if err := e.foldStage(ctx, st, store.StageFailed, fmt.Sprintf("max_attempts %d reached", stg.AttemptLimit()), nil, nil); err != nil {
-			return true, err
-		}
-		state[st.StageID], capped = store.StageFailed, true
-	}
-	if capped {
-		passed = continuedPast(sp, stages, latest)
-		held = heldBack(sp, stages, passed)
 	}
 
 	// Start every pending stage whose needs all succeeded (or failed with
@@ -257,7 +238,7 @@ func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, 
 	}
 	if allOK {
 		e.Log.Info("run succeeded", "run", run.ID, "continued_past", len(passed))
-		if err := e.Store.FinishRun(ctx, run.ID, store.RunSucceeded, "", "", e.now()); err != nil {
+		if err := e.Store.FinishRun(ctx, run.ID, store.RunSucceeded, "", "", nil, e.now()); err != nil {
 			return false, err
 		}
 		if run.EventID != 0 {
@@ -271,13 +252,16 @@ func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, 
 	}
 	final := store.RunBlocked
 	var haltStage, haltReason string
-	// The stage a usage limit skipped (the latest limit, if several). The
-	// run ends skipped only if nothing else needs attention: a failed or
-	// blocked stage keeps the run failed or blocked, and resumable.
+	// The stage a usage limit ended, and when that limit does (the latest, if
+	// several). The run ends skipped only if nothing else needs attention: a
+	// failed or blocked stage keeps the run failed or blocked, and resumable.
 	var limitStage string
-	var limitUntil time.Time
+	var until *time.Time
 	needsAttention := false
 	for _, st := range stages {
+		if (st.State == store.StageSkipped || st.State == store.StageFailed) && st.LimitedUntil != nil && (until == nil || st.LimitedUntil.After(*until)) {
+			limitStage, until = st.StageID, st.LimitedUntil
+		}
 		if passed[st.StageID] {
 			continue
 		}
@@ -287,14 +271,10 @@ func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, 
 			needsAttention = true
 		case store.StageBlocked:
 			needsAttention = true
-		case store.StageSkipped:
-			if st.LimitedUntil != nil && (limitStage == "" || st.LimitedUntil.After(limitUntil)) {
-				limitStage, limitUntil = st.StageID, *st.LimitedUntil
-			}
 		}
 	}
 	if !needsAttention && limitStage != "" {
-		reason := store.UsageLimitReason(limitUntil)
+		reason := store.UsageLimitReason(*until)
 		for i := range stages {
 			if stages[i].State == store.StagePending {
 				if err := e.foldStage(ctx, &stages[i], store.StageSkipped, "not run: "+reason, nil, nil); err != nil {
@@ -303,9 +283,8 @@ func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, 
 			}
 		}
 		e.Log.Info("run skipped", "run", run.ID, "stage", limitStage, "reason", reason)
-		return false, e.Store.FinishRunLimited(ctx, run.ID, store.RunSkipped, limitStage, reason, limitUntil, e.now())
+		return false, e.Store.FinishRun(ctx, run.ID, store.RunSkipped, limitStage, reason, until, e.now())
 	}
-	var cappedUntil *time.Time // the limit that ended a stage's last attempt
 	for _, st := range stages {
 		if passed[st.StageID] {
 			continue
@@ -313,11 +292,6 @@ func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, 
 		if st.State == store.StageFailed || st.State == store.StageBlocked || st.State == store.StageCancelled {
 			haltStage, haltReason = st.StageID, st.State+": "+st.Summary
 			break
-		}
-	}
-	for _, st := range stages {
-		if st.State == store.StageFailed && st.LimitedUntil != nil && (cappedUntil == nil || st.LimitedUntil.After(*cappedUntil)) {
-			cappedUntil = st.LimitedUntil
 		}
 	}
 	for i := range stages {
@@ -329,10 +303,7 @@ func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, 
 	}
 	e.Log.Warn("run parked", "run", run.ID, "state", final, "stage", haltStage, "reason", haltReason)
 	haltReason = strings.TrimSuffix(haltReason, ": ")
-	if cappedUntil != nil {
-		return false, e.Store.FinishRunLimited(ctx, run.ID, final, haltStage, haltReason, *cappedUntil, e.now())
-	}
-	return false, e.Store.FinishRun(ctx, run.ID, final, haltStage, haltReason, e.now())
+	return false, e.Store.FinishRun(ctx, run.ID, final, haltStage, haltReason, until, e.now())
 }
 
 // foldDeferred decides what an attempt that started nothing (its backend

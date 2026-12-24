@@ -580,7 +580,7 @@ func TestScheduleFiresWhenDueAndNotWhileActive(t *testing.T) {
 	if len(runs) != 1 {
 		t.Fatalf("%d runs while one is active, want 1", len(runs))
 	}
-	if err := h.eng.Store.FinishRun(ctx, runs[0].ID, store.RunFailed, "a", "x", h.now); err != nil {
+	if err := h.eng.Store.FinishRun(ctx, runs[0].ID, store.RunFailed, "a", "x", nil, h.now); err != nil {
 		t.Fatal(err)
 	}
 	if err := h.eng.schedule(ctx); err != nil {

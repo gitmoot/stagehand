@@ -431,8 +431,9 @@ type Run struct {
 	// FilesDeletedAt is when the run's directory and payload were deleted
 	// (retention); such a run can no longer be resumed.
 	FilesDeletedAt *time.Time
-	// LimitedUntil is set on a skipped run: the provider's usage limit
-	// lasts until then.
+	// LimitedUntil is set on a run that a provider's usage limit skipped, or
+	// one of whose stages it ended: the limit lasts until then. A resumed run
+	// keeps it only until it ends again.
 	LimitedUntil *time.Time
 }
 
@@ -799,18 +800,12 @@ func (s *Store) RunSlots(ctx context.Context, pipeline string) (running, schedul
 	return running, scheduled, err
 }
 
-// FinishRun records a run's terminal state.
-func (s *Store) FinishRun(ctx context.Context, id int64, state, haltStage, haltReason string, at time.Time) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE runs SET state=?, halt_stage=?, halt_reason=?, finished_at=? WHERE id=? AND state=?`,
-		state, haltStage, haltReason, fmtTime(at), id, RunRunning)
-	return expectOne(res, err, fmt.Sprintf("running run %d", id))
-}
-
-// FinishRunLimited is FinishRun for a run a usage limit ended; the limit lasts
-// until until, and the pipeline's slots before then are skipped.
-func (s *Store) FinishRunLimited(ctx context.Context, id int64, state, haltStage, haltReason string, until, at time.Time) error {
+// FinishRun records a run's terminal state. until is when the usage limit
+// that ended a stage of it lasts to, or nil: the pipeline's slots before then
+// are skipped.
+func (s *Store) FinishRun(ctx context.Context, id int64, state, haltStage, haltReason string, until *time.Time, at time.Time) error {
 	res, err := s.db.ExecContext(ctx, `UPDATE runs SET state=?, halt_stage=?, halt_reason=?, limited_until=?, finished_at=? WHERE id=? AND state=?`,
-		state, haltStage, haltReason, fmtLimitTime(until), fmtTime(at), id, RunRunning)
+		state, haltStage, haltReason, fmtLimitTimePtr(until), fmtTime(at), id, RunRunning)
 	return expectOne(res, err, fmt.Sprintf("running run %d", id))
 }
 
@@ -844,17 +839,19 @@ type StageReset struct {
 }
 
 // ResumeRun moves a parked run back to running and resets the given stages to
-// pending, in one transaction. It fails with ErrActiveRun if the pipeline has
-// no free run slot at the given time (see takeRunSlot).
-func (s *Store) ResumeRun(ctx context.Context, id int64, resets []StageReset, at time.Time) error {
+// pending, in one transaction. finished is the run's FinishedAt as the caller
+// read it before choosing the resets: if the run was resumed and ended again
+// since, they are out of date and ResumeRun fails. It fails with ErrActiveRun
+// if the pipeline has no free run slot at the given time (see takeRunSlot).
+func (s *Store) ResumeRun(ctx context.Context, id int64, finished *time.Time, resets []StageReset, at time.Time) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 	var pipeline, trigger, state string
-	var deleted sql.NullString
-	if err := tx.QueryRowContext(ctx, `SELECT pipeline, trigger, state, files_deleted_at FROM runs WHERE id=?`, id).Scan(&pipeline, &trigger, &state, &deleted); err != nil {
+	var deleted, ended sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT pipeline, trigger, state, files_deleted_at, finished_at FROM runs WHERE id=?`, id).Scan(&pipeline, &trigger, &state, &deleted, &ended); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("run %d %w", id, ErrNotFound)
 		}
@@ -869,6 +866,13 @@ func (s *Store) ResumeRun(ctx context.Context, id int64, resets []StageReset, at
 	}
 	if deleted.Valid {
 		return fmt.Errorf("run %d cannot be resumed: its files and payload were deleted at %s", id, deleted.String)
+	}
+	now, err := parseTimePtr(ended)
+	if err != nil {
+		return err
+	}
+	if (now == nil) != (finished == nil) || now != nil && !now.Equal(*finished) {
+		return fmt.Errorf("run %d was resumed by someone else meanwhile and has ended again; look at it and resume again", id)
 	}
 	if err := takeRunSlot(ctx, tx, pipeline, trigger, at); err != nil {
 		return err
