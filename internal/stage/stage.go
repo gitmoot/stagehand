@@ -98,13 +98,19 @@ type Result struct {
 type Usage struct {
 	// Complete: every forwarded call either was refused or is in the
 	// attempt's cost and tokens. Otherwise those may be too low. Retries
-	// inside omp's auth-gateway are one call here.
+	// inside omp's auth-gateway are one call here; ProviderRequests has them.
 	Complete bool `json:"complete"`
 	// ModelCalls is how many calls were forwarded, nil if nothing counted.
 	ModelCalls *int64 `json:"model_calls"`
 	// Models names the models that were called, as omp's auth-gateway
 	// reports them.
 	Models []string `json:"models_called"`
+	// AnsweredBy names the models the provider said it answered with;
+	// "unknown" is among them if a call did not say.
+	AnsweredBy []string `json:"answered_by"`
+	// ProviderRequests is how many requests the provider got, nil if a call
+	// did not say.
+	ProviderRequests *int64 `json:"provider_requests"`
 }
 
 // Executor runs one attempt. It must return when ctx is done, after stopping

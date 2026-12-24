@@ -155,12 +155,19 @@ omp -p --mode=json --no-session --no-skills --no-rules --no-extensions --no-lsp 
     was cut off or answered with a 5xx, or because omp knows no price for the model.
     - Not visible here: when a provider's answer breaks off before its first text, omp's auth-gateway
       asks again by itself and reports only the last answer. What the broken ones used is missing
-      from the totals even when `complete` is `true`.
+      from the totals even when `complete` is `true`. `provider_requests` is then higher than
+      `model_calls`.
   - `model_calls`: how many calls the run gateway forwarded; `null` with the `local` executor, which
     does not count them.
-  - `models_called`: the models omp's auth-gateway says it called, empty when it does not say. This is
-    not proof of who answered: a provider that answers with another model than it was asked for does
-    not show here, because the auth-gateway does not pass that on.
+  - `models_called`: the models omp's auth-gateway says it called, empty when it does not say. This
+    repeats the model that was asked for; `answered_by` says who answered.
+  - `answered_by`: the models the provider named in its answers. `unknown` is in the list when a call
+    did not say, for example because its answer was cut off.
+  - `provider_requests`: how many requests the provider got for these calls, the ones omp's
+    auth-gateway repeated by itself included; `null` when a call did not say.
+  - Both come from omp's auth-gateway, and only for Anthropic models, from the build with
+    [jerryfane/oh-my-pi#61](https://github.com/jerryfane/oh-my-pi/pull/61) on. Otherwise they are
+    `["unknown"]` and `null`. They are the gateway's word, not a signature by the provider.
   - An attempt during which the runner crashed has no `usage`: nothing is known.
 - **Call cap:** `retry` counts omp runs, not model calls: omp retries a failing call by itself, up to
   about 13 times a minute (omp 19.8.7), until the stage's `timeout`. With `max_calls`, the run
