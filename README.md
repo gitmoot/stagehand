@@ -186,7 +186,8 @@ omp -p --mode=json --no-session --no-skills --no-rules --no-extensions --no-lsp 
   or in a form it cannot read is not sent, and the stage fails with `over max_output_tokens`.
   - **The provider is asked for more than N.** The omp auth-gateway (19.8.7) adds an allowance for
     thinking to every call with thinking on: 4,096 tokens at effort `low`, 8,192 at `medium`, 16,384 at
-    `high`, 32,768 at `xhigh` and `max`. Thinking and answer share the sum.
+    `high`, 32,768 at `xhigh` and `max`. Thinking and answer share the sum. On current Claude models
+    `off` and `minimal` count as `low`.
   - An answer that is cut off fails the stage.
   - It holds per call; `max_calls` limits their number.
   - It needs an `anthropic/<model>` model: the ChatGPT subscription (`openai-codex`) takes no output
@@ -410,7 +411,7 @@ Unit files and an example config are in [`deploy/`](deploy/).
     run, instead of 1, and print `run #N skipped: usage limit until <time>; the next slot runs as
     usual`.
   - `status --json` shows `limited_until` on a pipeline while its limit lasts, and on its
-    `last_run` when a limit skipped it or ended the last attempt `max_attempts` allows.
+    `last_run` when a limit skipped it or ended one of its stages.
     `show <run-id> --json` shows it on the run and on the stage and attempt the limit stopped.
   - The wait is a runner setting: `agent: {usage_limit_wait: 5m}` in the settings file (a Go
     duration from `0` to `30m`; `0` means the default `2m`).

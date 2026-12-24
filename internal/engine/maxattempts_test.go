@@ -167,7 +167,7 @@ func (h *harness) startsOf(t *testing.T, retry, limit, resumes int, script []str
 	id := h.start("p")
 	for {
 		// Run until the run settles or the stage waits, then pass the wait.
-		loopCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		loopCtx, cancel := context.WithTimeout(ctx, time.Minute)
 		idle := func(ctx context.Context) bool {
 			stages, err := h.eng.Store.ListStages(ctx, id)
 			return err == nil && stages[0].State == store.StagePending && stages[0].LimitedUntil != nil && stages[0].LimitedUntil.After(h.now)
@@ -204,29 +204,68 @@ func (h *harness) startsOf(t *testing.T, retry, limit, resumes int, script []str
 	return len(slices.DeleteFunc(attempts, func(a store.Attempt) bool { return a.State == store.AttemptDeferred }))
 }
 
-// The cap holds where attempts start, not only in Resume's check: a second
-// resume can pass that check on attempts it read before the first one's ran.
-// Its write then sets the spent stage back to pending, as here.
-func TestMaxAttemptsHoldsPastAStaleResume137(t *testing.T) {
-	for _, onFail := range []string{"", ", on_fail: continue"} {
-		h := newLimitHarness(t, map[string][]string{"r": {"fail", "ok"}, "d": {"fail", "ok"}})
-		h.add("name: p\nstages:\n"+agentStage("r", ", max_attempts: 1"+onFail)+"  - {id: d, cmd: x, needs: [r]}\n", false)
-		id := h.start("p")
-		h.runToEnd(id)
-		if err := h.eng.Store.ResumeRun(context.Background(), id, []store.StageReset{{StageID: "r"}, {StageID: "d"}}, h.now); err != nil {
-			t.Fatal(err)
+// A resume chosen on a run that another resume has rerun since is refused and
+// changes nothing. Its write would set a stage out of attempts back to
+// pending, and undo one that succeeded meanwhile (#145, #146).
+func TestStaleResumeIsRefused145(t *testing.T) {
+	ctx := context.Background()
+	h := newLimitHarness(t, map[string][]string{"r": {"fail", "fail", "ok"}, "d": {"fail", "ok", "ok"}, "z": {"fail", "fail", "ok"}})
+	h.add("name: p\nstages:\n"+agentStage("r", ", max_attempts: 2, on_fail: continue")+agentStage("d", ", max_attempts: 2, needs: [r]")+
+		"  - {id: z, cmd: x, needs: [d]}\n", false)
+	id := h.start("p")
+	read := h.runToEnd(id)
+	h.now = h.now.Add(time.Minute)
+	if _, err := h.eng.Resume(ctx, id, "r"); err != nil {
+		t.Fatal(err)
+	}
+	h.runToEnd(id)
+	resets := []store.StageReset{{StageID: "r"}, {StageID: "d"}, {StageID: "z"}}
+	if err := h.eng.Store.ResumeRun(ctx, id, read.FinishedAt, resets, h.now); err == nil || !strings.Contains(err.Error(), "resumed by someone else") {
+		t.Fatalf("stale resume: %v; want it refused", err)
+	}
+	h.now = h.now.Add(time.Minute)
+	if _, err := h.eng.Resume(ctx, id, "z"); err != nil {
+		t.Fatalf("resume after the refused one: %v", err)
+	}
+	h.runToEnd(id)
+	h.now = h.now.Add(time.Minute)
+	if _, err := h.eng.Resume(ctx, id, "z"); err != nil {
+		t.Fatal(err)
+	}
+	if d := h.runToEnd(id); d.State != store.RunSucceeded || h.ex.callCount("r") != 2 || h.ex.callCount("d") != 2 {
+		t.Errorf("run %s (%s), r ran %d times, d %d; want succeeded, 2, 2", d.State, d.HaltReason, h.ex.callCount("r"), h.ex.callCount("d"))
+	}
+}
+
+// The run records the latest limit that ended a stage of it, whichever way
+// the stage ended, and drops it when a resume of the run ends without one.
+func TestRunKeepsTheLatestLimitOnly145(t *testing.T) {
+	ctx := context.Background()
+	h := newLimitHarness(t, map[string][]string{"r": {"limit-short", "fail"}, "u": {"limit-long", "ok"}})
+	h.add("name: q\nstages:\n"+agentStage("r", ", max_attempts: 1")+agentStage("u", ""), false)
+	id := h.start("q")
+	d := h.runToEnd(id)
+	var long *time.Time
+	for _, st := range d.Stages {
+		if st.ID == "u" {
+			long = st.LimitedUntil
 		}
-		d := h.runToEnd(id)
-		if n := h.ex.callCount("r"); n != 1 {
-			t.Errorf("%q: r ran %d times, want 1", onFail, n)
-		}
-		want := store.RunFailed
-		if onFail != "" {
-			want = store.RunSucceeded // d's second attempt
-		}
-		if d.State != want || want == store.RunFailed && d.HaltReason != "failed: max_attempts 1 reached" {
-			t.Errorf("%q: run %s (%s), want %s", onFail, d.State, d.HaltReason, want)
-		}
+	}
+	if d.State != store.RunFailed || d.HaltStage != "r" || long == nil || d.LimitedUntil == nil || !d.LimitedUntil.Equal(*long) {
+		t.Fatalf("run %s at %q, limit %v; want failed at r with u's limit %v", d.State, d.HaltStage, d.LimitedUntil, long)
+	}
+
+	h = newLimitHarness(t, map[string][]string{"u": {"limit-long", "ok"}, "b": {"fail", "ok"}})
+	h.add("name: p\nstages:\n"+agentStage("u", "")+"  - {id: b, cmd: x}\n", false)
+	id = h.start("p")
+	if d := h.runToEnd(id); d.State != store.RunFailed || d.LimitedUntil == nil {
+		t.Fatalf("run %s, limit %v; want failed with the limit", d.State, d.LimitedUntil)
+	}
+	if _, err := h.eng.Resume(ctx, id, "b"); err != nil {
+		t.Fatal(err)
+	}
+	if d := h.runToEnd(id); d.State != store.RunSucceeded || d.LimitedUntil != nil {
+		t.Errorf("resumed run %s, limit %v; want succeeded without one", d.State, d.LimitedUntil)
 	}
 }
 

@@ -374,8 +374,8 @@ func (e *Engine) Resume(ctx context.Context, runID int64, from string) (pipeline
 		resets = append(resets, store.StageReset{StageID: st.StageID, Forced: st.Forced})
 	}
 	// A stage out of attempts can only be skipped again, by a decision that
-	// this resume retains. advance() enforces the cap; refusing here leaves
-	// the run as it is.
+	// this resume retains. ResumeRun refuses if the run has moved on since it
+	// was read above, so the attempts counted here are all there are.
 	waived, _ := waivers(sp, stages, latest)
 	for i := range stages {
 		st := &stages[i]
@@ -384,7 +384,7 @@ func (e *Engine) Resume(ctx context.Context, runID int64, from string) (pipeline
 			return "", fmt.Errorf("run %d cannot be resumed from %s: stage %q would run again, and its max_attempts %d is reached; start a new run", runID, from, st.StageID, stg.AttemptLimit())
 		}
 	}
-	if err := e.Store.ResumeRun(ctx, runID, resets, e.now()); err != nil {
+	if err := e.Store.ResumeRun(ctx, runID, run.FinishedAt, resets, e.now()); err != nil {
 		return "", err
 	}
 	e.Log.Info("run resumed", "run", runID, "from", from, "stages", ids)

@@ -108,7 +108,7 @@ func checkRunLimit(t *testing.T, s *Store) {
 	if ids, err := s.ActiveRunIDs(ctx, "p"); err != nil || len(ids) != 2 || ids[0] != first {
 		t.Fatalf("active runs %v, %v; want two, oldest %d first", ids, err, first)
 	}
-	if err := s.FinishRun(ctx, first, RunFailed, "a", "boom", base); err != nil {
+	if err := s.FinishRun(ctx, first, RunFailed, "a", "boom", nil, base); err != nil {
 		t.Fatal(err)
 	}
 	// A replacement lowering the cap to 1 holds at once: one run is still
@@ -122,13 +122,13 @@ func checkRunLimit(t *testing.T, s *Store) {
 	if err != nil {
 		t.Fatalf("run in a freed slot: %v", err)
 	}
-	if err := s.ResumeRun(ctx, first, []StageReset{{StageID: "a"}}, time.Now()); !errors.Is(err, ErrActiveRun) {
+	if err := s.ResumeRun(ctx, first, &base, []StageReset{{StageID: "a"}}, time.Now()); !errors.Is(err, ErrActiveRun) {
 		t.Fatalf("resume into a full pipeline: %v; want ErrActiveRun", err)
 	}
-	if err := s.FinishRun(ctx, third, RunCancelled, "", "", base); err != nil {
+	if err := s.FinishRun(ctx, third, RunCancelled, "", "", nil, base); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ResumeRun(ctx, first, []StageReset{{StageID: "a"}}, time.Now()); err != nil {
+	if err := s.ResumeRun(ctx, first, &base, []StageReset{{StageID: "a"}}, time.Now()); err != nil {
 		t.Fatalf("resume into a freed slot: %v", err)
 	}
 }
@@ -165,7 +165,7 @@ func TestScheduledRunsCoalesceInsideTheAdmissionTransaction(t *testing.T) {
 	if !dueAt().Equal(next) {
 		t.Fatalf("next due %v after the scheduled run; want %v", dueAt(), next)
 	}
-	if err := s.FinishRun(ctx, old, RunFailed, "a", "boom", base); err != nil {
+	if err := s.FinishRun(ctx, old, RunFailed, "a", "boom", nil, base); err != nil {
 		t.Fatal(err)
 	}
 	later := next.Add(time.Hour)
@@ -178,7 +178,7 @@ func TestScheduledRunsCoalesceInsideTheAdmissionTransaction(t *testing.T) {
 	if !dueAt().Equal(later) {
 		t.Fatalf("a refused scheduled run moved next due to %v; want %v", dueAt(), later)
 	}
-	if err := s.ResumeRun(ctx, old, []StageReset{{StageID: "a"}}, time.Now()); !errors.Is(err, ErrActiveRun) || strings.Contains(err.Error(), "max_running") {
+	if err := s.ResumeRun(ctx, old, &base, []StageReset{{StageID: "a"}}, time.Now()); !errors.Is(err, ErrActiveRun) || strings.Contains(err.Error(), "max_running") {
 		t.Fatalf("resumed scheduled run beside a running one: %v; want ErrActiveRun naming the scheduled run, not the cap", err)
 	}
 	mr := sr
