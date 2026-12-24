@@ -173,8 +173,8 @@ omp -p --mode=json --no-session --no-skills --no-rules --no-extensions --no-lsp 
 - **Attempt cap:** with `max_attempts: N`, the stage gets at most N attempts in one run. `retry`,
   a waited-out usage limit, `resume` and an attempt a crash interrupted all count. An attempt
   whose sandbox was refused, so that omp never started, does not.
-  - When none is left, a failed attempt fails the stage, and so does a usage limit, short or
-    long, in event runs too. The run then ends `failed`, never `skipped`.
+  - When none is left, a usage limit fails the stage, short or long, in event runs too. The run
+    then ends `failed`, not `skipped`. Slots that fall due before the limit ends are skipped as usual.
   - `resume` is refused, and changes nothing, if it would run the stage again. Stages after it can
     still be resumed.
   - `max_attempts: 1` with `max_calls: 1` lets one model call of the stage leave the runner in a
@@ -392,8 +392,8 @@ Unit files and an example config are in [`deploy/`](deploy/).
     run, instead of 1, and print `run #N skipped: usage limit until <time>; the next slot runs as
     usual`.
   - `status --json` shows `limited_until` on a pipeline while its limit lasts, and on its
-    `last_run` when a limit skipped it. `show <run-id> --json` shows it on the run and on the
-    stage and attempt the limit stopped.
+    `last_run` when a limit skipped it or ended the last attempt `max_attempts` allows.
+    `show <run-id> --json` shows it on the run and on the stage and attempt the limit stopped.
   - The wait is a runner setting: `agent: {usage_limit_wait: 5m}` in the settings file (a Go
     duration from `0` to `30m`; `0` means the default `2m`).
 - **Spec snapshot:** each run keeps the spec it started with. Editing or replacing the pipeline

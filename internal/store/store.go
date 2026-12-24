@@ -806,11 +806,11 @@ func (s *Store) FinishRun(ctx context.Context, id int64, state, haltStage, haltR
 	return expectOne(res, err, fmt.Sprintf("running run %d", id))
 }
 
-// FinishRunSkipped ends a running run as skipped by a usage limit that lasts
-// until until, halted at haltStage.
-func (s *Store) FinishRunSkipped(ctx context.Context, id int64, haltStage string, until, at time.Time) error {
+// FinishRunLimited is FinishRun for a run a usage limit ended; the limit lasts
+// until until, and the pipeline's slots before then are skipped.
+func (s *Store) FinishRunLimited(ctx context.Context, id int64, state, haltStage, haltReason string, until, at time.Time) error {
 	res, err := s.db.ExecContext(ctx, `UPDATE runs SET state=?, halt_stage=?, halt_reason=?, limited_until=?, finished_at=? WHERE id=? AND state=?`,
-		RunSkipped, haltStage, UsageLimitReason(until), fmtLimitTime(until), fmtTime(at), id, RunRunning)
+		state, haltStage, haltReason, fmtLimitTime(until), fmtTime(at), id, RunRunning)
 	return expectOne(res, err, fmt.Sprintf("running run %d", id))
 }
 

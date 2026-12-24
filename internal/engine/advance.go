@@ -68,7 +68,7 @@ func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, 
 		var needs []string
 		var limitedUntil *time.Time
 		summary := a.Summary
-		spent := attemptsSpent(stg, attempts)
+		spent := attemptsSpent(stg, *st, attempts)
 		switch a.State {
 		case store.AttemptSucceeded:
 			state = store.StageSucceeded
@@ -92,6 +92,10 @@ func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, 
 			if spent {
 				// No attempt is left to run after the limit, now or by resume.
 				state, summary = store.StageFailed, fmt.Sprintf("%s (max_attempts %d reached)", a.Summary, stg.AttemptLimit())
+				if run.EventID == 0 {
+					// Slots during the limit are still skipped.
+					limitedUntil = a.LimitedUntil
+				}
 			} else {
 				state, summary, limitedUntil = e.foldLimited(run, st, a)
 			}
@@ -165,6 +169,25 @@ func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, 
 			}
 			state[stg.ID] = store.StageSucceeded
 		}
+	}
+
+	// max_attempts holds here, whatever set the stage back to pending: Resume
+	// refuses a spent stage, but on attempts it read before its write.
+	capped := false
+	for i := range stages {
+		st := &stages[i]
+		stg, ok := sp.Stage(st.StageID)
+		if !ok || st.State != store.StagePending || !needsMet(stg.Needs, state, passed) || held[st.StageID] || !attemptsSpent(stg, *st, attempts) {
+			continue
+		}
+		if err := e.foldStage(ctx, st, store.StageFailed, fmt.Sprintf("max_attempts %d reached", stg.AttemptLimit()), nil, nil); err != nil {
+			return true, err
+		}
+		state[st.StageID], capped = store.StageFailed, true
+	}
+	if capped {
+		passed = continuedPast(sp, stages, latest)
+		held = heldBack(sp, stages, passed)
 	}
 
 	// Start every pending stage whose needs all succeeded (or failed with
@@ -280,8 +303,9 @@ func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, 
 			}
 		}
 		e.Log.Info("run skipped", "run", run.ID, "stage", limitStage, "reason", reason)
-		return false, e.Store.FinishRunSkipped(ctx, run.ID, limitStage, limitUntil, e.now())
+		return false, e.Store.FinishRunLimited(ctx, run.ID, store.RunSkipped, limitStage, reason, limitUntil, e.now())
 	}
+	var cappedUntil *time.Time // the limit that ended a stage's last attempt
 	for _, st := range stages {
 		if passed[st.StageID] {
 			continue
@@ -289,6 +313,11 @@ func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, 
 		if st.State == store.StageFailed || st.State == store.StageBlocked || st.State == store.StageCancelled {
 			haltStage, haltReason = st.StageID, st.State+": "+st.Summary
 			break
+		}
+	}
+	for _, st := range stages {
+		if st.State == store.StageFailed && st.LimitedUntil != nil && (cappedUntil == nil || st.LimitedUntil.After(*cappedUntil)) {
+			cappedUntil = st.LimitedUntil
 		}
 	}
 	for i := range stages {
@@ -299,7 +328,11 @@ func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, 
 		}
 	}
 	e.Log.Warn("run parked", "run", run.ID, "state", final, "stage", haltStage, "reason", haltReason)
-	return false, e.Store.FinishRun(ctx, run.ID, final, haltStage, strings.TrimSuffix(haltReason, ": "), e.now())
+	haltReason = strings.TrimSuffix(haltReason, ": ")
+	if cappedUntil != nil {
+		return false, e.Store.FinishRunLimited(ctx, run.ID, final, haltStage, haltReason, *cappedUntil, e.now())
+	}
+	return false, e.Store.FinishRun(ctx, run.ID, final, haltStage, haltReason, e.now())
 }
 
 // foldDeferred decides what an attempt that started nothing (its backend
@@ -330,15 +363,9 @@ func (e *Engine) foldDeferred(run store.Run, st *store.RunStage, a store.Attempt
 // attemptsSpent reports whether a stage has used up its max_attempts. Every
 // attempt in the run counts, those before a resume too, except the ones that
 // started nothing (deferred).
-func attemptsSpent(stg spec.Stage, attempts []store.Attempt) bool {
-	n := 0
-	for _, a := range attempts {
-		if a.StageID == stg.ID && a.State != store.AttemptDeferred {
-			n++
-		}
-	}
+func attemptsSpent(stg spec.Stage, st store.RunStage, attempts []store.Attempt) bool {
 	limit := stg.AttemptLimit()
-	return limit > 0 && n >= limit
+	return limit > 0 && st.Attempts-deferredSince(attempts, st.StageID, 0) >= limit
 }
 
 // deferredStreakStart is when the unbroken run of deferred attempts ending

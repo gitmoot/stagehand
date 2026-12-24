@@ -349,7 +349,8 @@ func (e *Engine) Resume(ctx context.Context, runID int64, from string) (pipeline
 	// A stage the run continued past (on_fail: continue) is settled: the
 	// stages after it already ran without it, so only --from it or a stage
 	// before it reruns it.
-	passed := continuedPast(sp, stages, latestAttempts(attempts))
+	latest := latestAttempts(attempts)
+	passed := continuedPast(sp, stages, latest)
 	for _, st := range stages {
 		if st.State != store.StageSucceeded && !passed[st.StageID] {
 			reset[st.StageID] = true
@@ -362,19 +363,26 @@ func (e *Engine) Resume(ctx context.Context, runID int64, from string) (pipeline
 	// retained decision applies until the stage that made it reruns.
 	var resets []store.StageReset
 	var ids []string
-	for _, st := range stages {
+	for i := range stages {
+		st := &stages[i]
 		if !reset[st.StageID] {
 			continue
 		}
+		st.State = store.StagePending
+		st.Forced = explicit && st.StageID == from || st.Forced && !(explicit && rewound[st.StageID])
+		ids = append(ids, st.StageID)
+		resets = append(resets, store.StageReset{StageID: st.StageID, Forced: st.Forced})
+	}
+	// A stage out of attempts can only be skipped again, by a decision that
+	// this resume retains. advance() enforces the cap; refusing here leaves
+	// the run as it is.
+	waived, _ := waivers(sp, stages, latest)
+	for i := range stages {
+		st := &stages[i]
 		stg, _ := sp.Stage(st.StageID)
-		if attemptsSpent(stg, attempts) {
+		if _, skipped := waived[st.StageID]; reset[st.StageID] && !(skipped && waivable(st)) && attemptsSpent(stg, *st, attempts) {
 			return "", fmt.Errorf("run %d cannot be resumed from %s: stage %q would run again, and its max_attempts %d is reached; start a new run", runID, from, st.StageID, stg.AttemptLimit())
 		}
-		ids = append(ids, st.StageID)
-		resets = append(resets, store.StageReset{
-			StageID: st.StageID,
-			Forced:  explicit && st.StageID == from || st.Forced && !(explicit && rewound[st.StageID]),
-		})
 	}
 	if err := e.Store.ResumeRun(ctx, runID, resets, e.now()); err != nil {
 		return "", err
