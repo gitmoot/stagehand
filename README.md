@@ -420,7 +420,8 @@ Unit files and an example config are in [`deploy/`](deploy/).
     run, instead of 1, and print `run #N skipped: usage limit until <time>; the next slot runs as
     usual`.
   - `status --json` shows `limited_until` on a pipeline while its limit lasts, and on its
-    `last_run` when a limit skipped it or ended one of its stages.
+    `last_run` when a limit skipped it or ended one of its stages and was not over when the run
+    ended.
     `show <run-id> --json` shows it on the run and on the stage and attempt the limit stopped.
   - The wait is a runner setting: `agent: {usage_limit_wait: 5m}` in the settings file (a Go
     duration from `0` to `30m`; `0` means the default `2m`).

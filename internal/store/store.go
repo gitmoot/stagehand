@@ -432,7 +432,8 @@ type Run struct {
 	// (retention); such a run can no longer be resumed.
 	FilesDeletedAt *time.Time
 	// LimitedUntil is set on a run that a provider's usage limit skipped, or
-	// one of whose stages it ended: the limit lasts until then. A resumed run
+	// one of whose stages it ended, if the limit was still in force when the
+	// run ended: it lasts until then. A resumed run
 	// keeps it only until it ends again.
 	LimitedUntil *time.Time
 }
