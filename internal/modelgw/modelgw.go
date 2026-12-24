@@ -206,8 +206,8 @@ type session struct {
 	mu       sync.Mutex
 	refused  int64
 	models   []string
-	settled  int64    // calls that said who answered, or that nobody did
-	names    []string // see Calls.AnsweredBy
+	settled  int64    // calls that named a model or were refused
+	names    []string // the models they named, in order of first answer
 	counted  int64    // calls that said how many requests the provider got
 	provider int64    // the sum of those requests
 }
@@ -244,18 +244,18 @@ func headerUpstream(h http.Header) (u upstreamReport) {
 	return u
 }
 
-// settle records u for one call; the caller holds s.mu. answered: the call has
-// an answer, so a model gave it even if u does not name one.
-func (s *session) settle(u upstreamReport, answered bool) {
-	s.settled++
+// settle records u for one call; the caller holds s.mu. refused: the call never
+// ran, so nobody answered it.
+func (s *session) settle(u upstreamReport, refused bool) {
+	if refused || u.Model != "" || len(u.Models) > 0 {
+		s.settled++
+	}
 	if u.Attempts != nil && *u.Attempts > 0 {
 		s.counted++
 		s.provider += *u.Attempts
 	}
 	if u.Model != "" {
 		s.name(u.Model)
-	} else if answered && len(u.Models) == 0 {
-		s.name(modelUnknown)
 	}
 	for _, m := range u.Models {
 		s.name(m)
@@ -307,24 +307,27 @@ func (s *session) answered(resp *http.Response) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// A 4xx says the call was refused. A 5xx, or a 499 for a caller that went
+	// away, can also end a call the provider had started to answer.
+	refused := resp.StatusCode >= 400 && resp.StatusCode < 499
 	if u := headerUpstream(resp.Header); resp.StatusCode >= 400 {
-		s.settle(u, false)
+		s.settle(u, refused)
 	} else if media, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type")); media != "text/event-stream" {
-		s.settle(u, true)
+		s.settle(u, false)
 	} else {
 		resp.Body = &commentReader{ReadCloser: resp.Body, found: func(u upstreamReport) {
 			s.mu.Lock()
 			defer s.mu.Unlock()
-			s.settle(u, true)
+			s.settle(u, false)
 		}}
 	}
+	if refused {
+		s.refused++
+	}
 	if resp.StatusCode >= 400 {
-		// A 4xx says the call was refused. A 5xx, or a 499 for a caller that
-		// went away, can also end a call the provider had started to answer.
-		if resp.StatusCode < 499 {
-			s.refused++
-		}
-	} else if m := resp.Header.Get(headerModel); m != "" && !slices.Contains(s.models, m) {
+		return nil
+	}
+	if m := resp.Header.Get(headerModel); m != "" && !slices.Contains(s.models, m) {
 		s.models = append(s.models, m)
 	}
 	return nil
@@ -548,11 +551,19 @@ type Calls struct {
 	Refused   int64    // of those, answered with a 4xx: the call never ran
 	Models    []string // the models called, in order of first use, as omp's auth-gateway names them
 	// AnsweredBy are the models the provider named, in order of first answer.
-	// modelUnknown stands for a call that has not said who answered it.
+	// modelUnknown, last, stands for calls that have not said who answered.
 	AnsweredBy []string
-	// Provider is how many requests the provider got for the calls, those
-	// repeated by omp's auth-gateway included; nil if a call has not said.
-	Provider *int64
+	Provider   int64 // the requests the provider got for the counted calls
+	Uncounted  int64 // calls that have not said how many it got
+}
+
+// ProviderRequests is how many requests the provider got for the calls, those
+// repeated by omp's auth-gateway included; nil if a call has not said.
+func (c Calls) ProviderRequests() *int64 {
+	if c.Uncounted > 0 {
+		return nil
+	}
+	return &c.Provider
 }
 
 // Calls is what the session saw so far. After Close a request that was still
@@ -560,13 +571,11 @@ type Calls struct {
 func (s *Session) Calls() Calls {
 	s.s.mu.Lock()
 	defer s.s.mu.Unlock()
-	c := Calls{Forwarded: s.s.served.Load(), Refused: s.s.refused, Models: slices.Clone(s.s.models), AnsweredBy: slices.Clone(s.s.names)}
-	if s.s.settled < c.Forwarded && !slices.Contains(c.AnsweredBy, modelUnknown) {
+	c := Calls{Forwarded: s.s.served.Load(), Refused: s.s.refused, Models: slices.Clone(s.s.models), AnsweredBy: slices.Clone(s.s.names), Provider: s.s.provider}
+	if s.s.settled < c.Forwarded {
 		c.AnsweredBy = append(c.AnsweredBy, modelUnknown)
 	}
-	if n := s.s.provider; s.s.counted == c.Forwarded {
-		c.Provider = &n
-	}
+	c.Uncounted = c.Forwarded - s.s.counted
 	return c
 }
 

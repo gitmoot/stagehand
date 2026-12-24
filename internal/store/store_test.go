@@ -409,3 +409,47 @@ func TestDailyCeilingHoldsAcrossConcurrentStartsAndRestarts120(t *testing.T) {
 		t.Errorf("the first start of the next UTC day: %v", err)
 	}
 }
+
+// Of two limits a run can have, the older one from before a resume and the one
+// that just ended a stage, the later one still in force is kept (#150).
+func TestFinishRunKeepsTheLaterLimitInForce150(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	at := func(h int) *time.Time { t := now.Add(time.Duration(h) * time.Hour); return &t }
+	for name, c := range map[string]struct{ old, until, want *time.Time }{
+		"none":                    {nil, nil, nil},
+		"only the new one":        {nil, at(2), at(2)},
+		"old in force":            {at(2), nil, at(2)},
+		"old over":                {at(-1), nil, nil},
+		"old ends now":            {at(0), nil, nil},
+		"both, the new is later":  {at(1), at(2), at(2)},
+		"both, the old is later":  {at(2), at(1), at(2)},
+		"new over, old in force":  {at(1), at(-1), at(1)},
+		"new over, old over more": {at(-2), at(-1), at(-1)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, err := Open(ctx, filepath.Join(t.TempDir(), "stagehand.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			if err := s.InsertPipeline(ctx, Pipeline{Name: "p", SpecYAML: []byte("x"), SpecHash: "h", SourceDir: "/", CreatedAt: now, UpdatedAt: now}); err != nil {
+				t.Fatal(err)
+			}
+			id, err := s.CreateRun(ctx, Run{Pipeline: "p", Trigger: "manual", SpecYAML: []byte("x"), SpecHash: "h", SourceDir: "/", CreatedAt: now}, []string{"a"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.db.ExecContext(ctx, `UPDATE runs SET limited_until=? WHERE id=?`, fmtLimitTimePtr(c.old), id); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.FinishRun(ctx, id, RunFailed, "a", "x", c.until, now); err != nil {
+				t.Fatal(err)
+			}
+			got, err := s.PipelineLimitedUntil(ctx, "p")
+			if err != nil || (got == nil) != (c.want == nil) || got != nil && !got.Equal(*c.want) {
+				t.Errorf("limit %v, %v; want %v", got, err, c.want)
+			}
+		})
+	}
+}

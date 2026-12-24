@@ -109,6 +109,17 @@ func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, 
 		}
 	}
 
+	// The stage a usage limit ended, and when that limit does (the latest, if
+	// several). The run records it however it ends: the pipeline's slots before
+	// then are skipped.
+	var limitStage string
+	var until *time.Time
+	for _, st := range stages {
+		if (st.State == store.StageSkipped || st.State == store.StageFailed) && st.LimitedUntil != nil && (until == nil || st.LimitedUntil.After(*until)) {
+			limitStage, until = st.StageID, st.LimitedUntil
+		}
+	}
+
 	running := 0
 	for _, st := range stages {
 		if st.State == store.StageRunning {
@@ -128,7 +139,7 @@ func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, 
 			}
 		}
 		e.Log.Info("run cancelled", "run", run.ID)
-		return false, e.Store.FinishRun(ctx, run.ID, store.RunCancelled, "", errCancelled.Error(), nil, e.now())
+		return false, e.Store.FinishRun(ctx, run.ID, store.RunCancelled, "", errCancelled.Error(), until, e.now())
 	}
 
 	// A retained skip list (#70) that no longer passes the checks it passed
@@ -252,16 +263,10 @@ func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, 
 	}
 	final := store.RunBlocked
 	var haltStage, haltReason string
-	// The stage a usage limit ended, and when that limit does (the latest, if
-	// several). The run ends skipped only if nothing else needs attention: a
-	// failed or blocked stage keeps the run failed or blocked, and resumable.
-	var limitStage string
-	var until *time.Time
+	// A usage limit ends the run skipped only if nothing else needs attention:
+	// a failed or blocked stage keeps the run failed or blocked, and resumable.
 	needsAttention := false
 	for _, st := range stages {
-		if (st.State == store.StageSkipped || st.State == store.StageFailed) && st.LimitedUntil != nil && (until == nil || st.LimitedUntil.After(*until)) {
-			limitStage, until = st.StageID, st.LimitedUntil
-		}
 		if passed[st.StageID] {
 			continue
 		}

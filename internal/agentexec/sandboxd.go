@@ -143,7 +143,7 @@ func (s Sandboxd) maxTTL() time.Duration {
 
 // Run creates a VM, runs omp in it, and destroys it.
 func (s Sandboxd) Run(ctx context.Context, req Request, onLine func([]byte)) (int, error) {
-	calls := modelgw.Calls{Provider: new(int64)} // none until the gateway opens
+	var calls modelgw.Calls // none until the gateway opens
 	if req.Calls != nil {
 		defer func() { req.Calls(calls) }()
 	}
