@@ -11,12 +11,15 @@
 package modelgw
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -149,6 +152,43 @@ type Limit struct {
 	// Over runs when a call beyond Calls is refused; it may run more than
 	// once.
 	Over func()
+	// Output is the most output tokens a call may ask for (max_tokens in the
+	// Messages API). A call that asks for more, or whose limit cannot be read,
+	// is refused. 0: no cap.
+	Output int64
+	// OverOutput runs, with the reason, when a call is refused for Output; it
+	// may run more than once.
+	OverOutput func(why string)
+}
+
+// maxCall bounds the body of a call read to check Limit.Output.
+const maxCall = 64 << 20
+
+// overOutput says why r may ask for more than limit output tokens, or "". It
+// reads the body and puts it back.
+func overOutput(w http.ResponseWriter, r *http.Request, limit int64) string {
+	if r.URL.Path != "/v1/messages" || r.Header.Get("Content-Encoding") != "" {
+		return "a call whose max_tokens the runner cannot read (" + r.URL.Path + ")"
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxCall))
+	if err != nil {
+		return "a call the runner could not read: " + err.Error()
+	}
+	r.Body, r.ContentLength, r.TransferEncoding = io.NopCloser(bytes.NewReader(raw)), int64(len(raw)), nil
+	// A map, not a struct: encoding/json would let "MAX_TOKENS" set a field,
+	// while the provider reads only the exact name.
+	var body map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &body); err != nil {
+		return "a call that is not a JSON object"
+	}
+	var asked *int64
+	if err := json.Unmarshal(body["max_tokens"], &asked); err != nil || asked == nil {
+		return "a call without a whole number as max_tokens"
+	}
+	if *asked > limit {
+		return fmt.Sprintf("%d output tokens", *asked)
+	}
+	return ""
 }
 
 type session struct {
@@ -289,6 +329,13 @@ func (g *Gateway) bind() error {
 				return
 			}
 			if callsModel(r) {
+				if s.limit.Output > 0 {
+					if why := overOutput(w, r, s.limit.Output); why != "" {
+						s.limit.OverOutput(why)
+						http.Error(w, "output limit: "+why, http.StatusBadRequest)
+						return
+					}
+				}
 				if n := s.served.Add(1); s.limit.Calls > 0 && n > s.limit.Calls {
 					s.served.Add(-1)
 					s.limit.Over()

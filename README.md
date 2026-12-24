@@ -84,10 +84,12 @@ Agent stage keys (`agent: omp`):
 | `prompt` or `prompt_file` | The instructions. `prompt_file` is resolved relative to the spec's directory and must be a regular file, not a symlink |
 | `inputs` | Files from `$STAGEHAND_WORK` copied into the agent's working directory, each a regular file of at most 64 MiB. A stage with neither `read` nor `grep` gets their text in its prompt instead (see [Agent stages](#agent-stages)) |
 | `output` | Required. File in `$STAGEHAND_WORK` that the **runner** writes from the agent's final answer, which must be JSON |
-| `tools` | Read-only omp tools: `read`, `web_search`, `grep`, `glob`. Left out: `read, web_search`. An empty list (`tools: []`): no tools at all, so the agent sees only its prompt. `tools:` without a value is an error |
+| `tools` | Read-only omp tools: `read`, `web_search`, `grep`, `glob`. Left out: `read, web_search`. An empty list (`tools: []`): no tools at all, so the agent sees only its prompt and omp's own text (see [Agent stages](#agent-stages)). `tools:` without a value is an error |
 | `max_cost` | Required. Usage cap per attempt, in omp's list-price units (USD for API pricing) |
 | `max_calls` | The most model calls one attempt may make, at least 1. Left out: no cap (see [Agent stages](#agent-stages)) |
 | `max_attempts` | The most attempts of the stage in one run, at least 1, whatever starts them. Left out: no cap (see [Agent stages](#agent-stages)) |
+| `max_output_tokens` | The most output tokens one model call may ask for, thinking included, at least 1. Only with `model: anthropic/<model>`. Left out: omp's own value, 128,000 for current Claude models (see [Agent stages](#agent-stages)) |
+| `system_prompt` | Replaces omp's general coding-assistant text in front of the prompt. Left out: omp's text stays (see [Agent stages](#agent-stages)) |
 | `timeout` | Required for agent stages |
 
 Agent stages take no `cwd` or `env_keys`: the agent receives no environment and no secrets.
@@ -179,10 +181,23 @@ omp -p --mode=json --no-session --no-skills --no-rules --no-extensions --no-lsp 
     still be resumed.
   - `max_attempts: 1` with `max_calls: 1` lets one model call of the stage leave the runner in a
     run. A new run starts at zero; `max_runs_per_day` limits those.
+- **Output limit:** with `max_output_tokens: N`, omp asks the model for at most N tokens per call, and
+  the run gateway reads every call before it sends it. A call without `max_tokens`, with a higher one,
+  or in a form it cannot read is not sent, and the stage fails with `over max_output_tokens`.
+  - It counts thinking too. An answer the limit cuts off fails the stage.
+  - It holds per call; `max_calls` limits their number.
+  - It needs an `anthropic/<model>` model: the ChatGPT subscription (`openai-codex`) takes no output
+    limit. It also needs the `sandboxd` executor; with `local` such a stage fails without running omp.
 - **Time limit:** `timeout` applies, and omp also gets `--max-time` set to 90% of the time left,
   so it can report before it is stopped.
 - **Prompt:** the runner adds a short note to the prompt listing the input files and saying the
   answer must be JSON only.
+- **What omp adds:** even with `tools: []`, omp puts text of its own in front of the prompt (measured
+  with omp 19.8.7): about 11 KB of general instructions for a coding assistant, a short text with the
+  system, the model and working rules, and one line with the date and the folder.
+  - `system_prompt` replaces the first of these with your text, followed by a note of omp's about
+    redacted content (270 bytes). The other two stay.
+  - It is part of the registered pipeline. An input or an event cannot change it.
 
 Where omp runs is a host setting, not part of the pipeline. Set it in the runner settings file
 (`--config`, `$STAGEHAND_CONFIG`, or `<home>/config.yaml`):
