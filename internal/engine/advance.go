@@ -23,15 +23,16 @@ import (
 // stages to a later pass that may start them. It reports whether the run is
 // still running.
 func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, error) {
-	sp, err := spec.Load(run.SpecYAML)
-	if err != nil {
-		return false, e.Store.FinishRun(ctx, run.ID, store.RunFailed, "", "stored spec no longer loads: "+err.Error(), nil, e.now())
-	}
-	stages, err := e.Store.ListStages(ctx, run.ID)
+	attempts, err := e.Store.ListAttempts(ctx, run.ID)
 	if err != nil {
 		return true, err
 	}
-	attempts, err := e.Store.ListAttempts(ctx, run.ID)
+	until := e.limitInForce(run, attempts)
+	sp, err := spec.Load(run.SpecYAML)
+	if err != nil {
+		return false, e.Store.FinishRun(ctx, run.ID, store.RunFailed, "", "stored spec no longer loads: "+err.Error(), until, e.now())
+	}
+	stages, err := e.Store.ListStages(ctx, run.ID)
 	if err != nil {
 		return true, err
 	}
@@ -92,10 +93,7 @@ func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, 
 			if spent {
 				// No attempt is left to run after the limit, now or by resume.
 				state, summary = store.StageFailed, fmt.Sprintf("%s (max_attempts %d reached)", a.Summary, stg.AttemptLimit())
-				if run.EventID == 0 {
-					// Slots during the limit are still skipped.
-					limitedUntil = a.LimitedUntil
-				}
+				limitedUntil = a.LimitedUntil
 			} else {
 				state, summary, limitedUntil = e.foldLimited(run, st, a)
 			}
@@ -108,8 +106,6 @@ func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, 
 			return true, err
 		}
 	}
-
-	until := e.limitInForce(run, latest)
 
 	running := 0
 	for _, st := range stages {
@@ -572,16 +568,25 @@ func latestAttempts(attempts []store.Attempt) map[string]store.Attempt {
 	return latest
 }
 
-// limitInForce is when the latest usage limit ends that stopped the newest
-// attempt of a stage of run and is not over yet, or nil. The run records it
-// however it ends, and the pipeline's slots before then are skipped. A stage
-// that ran again after its limit shows that the limit no longer holds.
-func (e *Engine) limitInForce(run store.Run, latest map[string]store.Attempt) *time.Time {
+// limitInForce is when the latest usage limit ends that stopped a stage of run
+// and is not over yet, or nil. The run records it however it ends, and the
+// pipeline's slots before then are skipped. A stage that ran again after its
+// limit shows that the limit no longer holds; an attempt that is still running,
+// or that was deferred, cancelled or interrupted, shows nothing.
+func (e *Engine) limitInForce(run store.Run, attempts []store.Attempt) *time.Time {
 	if run.EventID != 0 {
 		return nil // an event run says nothing about the schedule
 	}
+	told := make([]store.Attempt, 0, len(attempts))
+	for _, a := range attempts {
+		switch a.State {
+		case store.AttemptRunning, store.AttemptDeferred, store.AttemptCancelled, store.AttemptInterrupted:
+		default:
+			told = append(told, a)
+		}
+	}
 	var until *time.Time
-	for _, a := range latest {
+	for _, a := range latestAttempts(told) {
 		if a.State == store.AttemptLimited && a.LimitedUntil != nil && a.LimitedUntil.After(e.now()) && (until == nil || a.LimitedUntil.After(*until)) {
 			until = a.LimitedUntil
 		}

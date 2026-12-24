@@ -328,6 +328,37 @@ func TestResumedRunKeepsALimitInForce150(t *testing.T) {
 	}
 }
 
+// Only a rerun that got as far as an answer clears a limit in force.
+func TestRerunThatShowsNothingKeepsTheLimit155(t *testing.T) {
+	ctx := context.Background()
+	for second, keeps := range map[string]bool{"ok": false, "blocked": false, "defer": true, "hang": true} {
+		h := newLimitHarness(t, map[string][]string{"u": {"limit-long", second}, "b": {"fail", "ok"}})
+		h.add("name: p\nstages:\n"+agentStage("u", "")+"  - {id: b, cmd: x}\n", false)
+		id := h.start("p")
+		limited := h.runToEnd(id).LimitedUntil
+		if limited == nil {
+			t.Fatal("the limit is not recorded")
+		}
+		if _, err := h.eng.Resume(ctx, id, "b"); err != nil {
+			t.Fatal(err)
+		}
+		if keeps {
+			go func() {
+				for h.ex.callCount("u") < 2 {
+					time.Sleep(time.Millisecond)
+				}
+				if err := h.eng.Cancel(ctx, id); err != nil {
+					t.Error(err)
+				}
+			}()
+		}
+		d := h.runToEnd(id)
+		if got := d.LimitedUntil; (got != nil) != keeps || keeps && !got.Equal(*limited) {
+			t.Errorf("rerun %s, run %s: limit %v, want kept %v (%v)", second, d.State, got, keeps, limited)
+		}
+	}
+}
+
 // A spent stage does not stand in the way of a resume that skips it: the
 // decision that it is not needed is kept, and only --from ran it.
 func TestMaxAttemptsLetsASpentStageBeSkippedAgain137(t *testing.T) {
