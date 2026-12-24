@@ -273,3 +273,26 @@ func TestArgsAllowOnlyDeclaredReadOnlyTools(t *testing.T) {
 		t.Error("oversized prompt accepted")
 	}
 }
+
+// Left out, system_prompt leaves omp's own text alone. Set, it is passed so
+// that omp cannot take it for a file name, and it counts towards the size
+// limit (#139).
+func TestArgsSystemPrompt139(t *testing.T) {
+	for text, want := range map[string][]string{"": nil, "notes.md": {"--system-prompt=notes.md\n"}, "Judge.\nOnly.": {"--system-prompt=Judge.\nOnly.\n"}} {
+		args, err := Args(spec.Stage{Agent: "omp", SystemPrompt: text}, 0, "do it")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := slices.DeleteFunc(slices.Clone(args), func(a string) bool { return !strings.HasPrefix(a, "--system-prompt") })
+		if !slices.Equal(got, want) {
+			t.Errorf("%q: %q, want %q", text, got, want)
+		}
+	}
+	half := strings.Repeat("x", MaxPromptBytes/2)
+	if _, err := Args(spec.Stage{Agent: "omp", SystemPrompt: half}, 0, half); err != nil {
+		t.Error(err)
+	}
+	if _, err := Args(spec.Stage{Agent: "omp", SystemPrompt: half + "x"}, 0, half); err == nil {
+		t.Error("oversized system prompt accepted")
+	}
+}

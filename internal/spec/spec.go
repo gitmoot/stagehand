@@ -158,6 +158,11 @@ type Stage struct {
 	// MaxAttempts caps the stage's attempts in one run, whatever starts them
 	// (retry, a waited-out usage limit, resume). nil: no cap. See AttemptLimit.
 	MaxAttempts *int `yaml:"max_attempts,omitempty"`
+	// SystemPrompt replaces omp's own coding-assistant text; "" keeps it.
+	SystemPrompt string `yaml:"system_prompt,omitempty"`
+	// MaxOutputTokens caps the output tokens one model call may ask for.
+	// nil: no cap. See OutputLimit.
+	MaxOutputTokens *int `yaml:"max_output_tokens,omitempty"`
 }
 
 // Kind classifies a validated stage.
@@ -221,6 +226,14 @@ func (s Stage) AttemptLimit() int {
 	return *s.MaxAttempts
 }
 
+// OutputLimit is MaxOutputTokens, or 0 when it is left out.
+func (s Stage) OutputLimit() int {
+	if s.MaxOutputTokens == nil {
+		return 0
+	}
+	return *s.MaxOutputTokens
+}
+
 // Load parses, normalizes and validates raw YAML. Unknown keys are errors so a
 // typo fails at add time instead of being ignored.
 func Load(raw []byte) (Spec, error) {
@@ -240,10 +253,11 @@ func Load(raw []byte) (Spec, error) {
 }
 
 // refuseBlankLimits rejects a tools, max_calls, max_attempts,
-// max_runs_per_day or user key without a value. Decoded into a Spec it looks
-// like a missing key, which would grant the default tools, any number of
-// calls, attempts or runs, or the runner's own rights, where the author meant
-// to set a limit.
+// max_output_tokens, system_prompt, max_runs_per_day or user key without a
+// value. Decoded into a Spec it looks like a missing key, which would grant
+// the default tools, any number of calls, attempts, output tokens or runs,
+// omp's own system text, or the runner's own rights, where the author meant to
+// set something else.
 func refuseBlankLimits(raw []byte) error {
 	var doc struct {
 		MaxRunsPerDay yaml.Node `yaml:"max_runs_per_day"`
@@ -253,6 +267,8 @@ func refuseBlankLimits(raw []byte) error {
 			Tools       yaml.Node `yaml:"tools"`
 			MaxCalls    yaml.Node `yaml:"max_calls"`
 			MaxAttempts yaml.Node `yaml:"max_attempts"`
+			MaxOutput   yaml.Node `yaml:"max_output_tokens"`
+			System      yaml.Node `yaml:"system_prompt"`
 		} `yaml:"stages"`
 	}
 	if err := yaml.Unmarshal(raw, &doc); err != nil {
@@ -275,6 +291,12 @@ func refuseBlankLimits(raw []byte) error {
 		if blank(st.MaxAttempts) {
 			return fmt.Errorf("stage %q: max_attempts has no value; give a number, or leave max_attempts out for no cap", st.ID)
 		}
+		if blank(st.MaxOutput) {
+			return fmt.Errorf("stage %q: max_output_tokens has no value; give a number, or leave max_output_tokens out for no cap", st.ID)
+		}
+		if text := ""; !st.System.IsZero() && (st.System.Decode(&text) != nil || strings.TrimSpace(text) == "") {
+			return fmt.Errorf("stage %q: system_prompt has no text; give it, or leave system_prompt out for omp's own", st.ID)
+		}
 	}
 	return nil
 }
@@ -286,10 +308,12 @@ func Hash(raw []byte) string {
 }
 
 var (
-	nameRE   = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
-	stageRE  = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
-	envKeyRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-	fileRE   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+	nameRE  = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+	stageRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
+	// anthropicRE is a plain anthropic model: no effort suffix, no pattern.
+	anthropicRE = regexp.MustCompile(`^anthropic/[A-Za-z0-9][A-Za-z0-9._-]*$`)
+	envKeyRE    = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	fileRE      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 )
 
 // Validate checks the structure. It reads no files and touches no state.
@@ -444,7 +468,8 @@ func (st Stage) validate() []error {
 			"model": st.Model != "", "effort": st.Effort != "", "prompt": st.Prompt != "",
 			"prompt_file": st.PromptFile != "", "inputs": len(st.Inputs) > 0, "output": st.Output != "",
 			"tools": st.Tools != nil, "max_cost": st.MaxCost != 0, "max_calls": st.MaxCalls != nil,
-			"max_attempts": st.MaxAttempts != nil,
+			"max_attempts": st.MaxAttempts != nil, "max_output_tokens": st.MaxOutputTokens != nil,
+			"system_prompt": st.SystemPrompt != "",
 		} {
 			if set {
 				add("%s is only for agent stages", key)
@@ -496,6 +521,14 @@ func (st Stage) validateAgent() []error {
 	}
 	if st.MaxAttempts != nil && *st.MaxAttempts < 1 {
 		add("max_attempts %d must be at least 1", *st.MaxAttempts)
+	}
+	if st.MaxOutputTokens != nil {
+		if *st.MaxOutputTokens < 1 {
+			add("max_output_tokens %d must be at least 1", *st.MaxOutputTokens)
+		}
+		if !anthropicRE.MatchString(st.Model) {
+			add("max_output_tokens needs model: anthropic/<model>; for other models the runner cannot hold it")
+		}
 	}
 	if st.Effort != "" && !slices.Contains(AgentEfforts, st.Effort) {
 		add("effort %q: use one of %s", st.Effort, strings.Join(AgentEfforts, ", "))

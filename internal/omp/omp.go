@@ -32,8 +32,8 @@ const MinMaxTime = 30 * time.Second
 // passed as --max-time so omp can stop and report before the runner kills
 // it; prompt goes after "--".
 func Args(st spec.Stage, maxTime time.Duration, prompt string) ([]string, error) {
-	if len(prompt) > MaxPromptBytes {
-		return nil, fmt.Errorf("prompt is %d bytes; the limit is %d (give large data as inputs to a stage with the read tool)", len(prompt), MaxPromptBytes)
+	if n := len(st.SystemPrompt) + len(prompt); n > MaxPromptBytes {
+		return nil, fmt.Errorf("prompt is %d bytes; the limit is %d (give large data as inputs to a stage with the read tool)", n, MaxPromptBytes)
 	}
 	args := []string{
 		"-p", "--mode=json", "--no-session", "--no-title",
@@ -44,6 +44,12 @@ func Args(st spec.Stage, maxTime time.Duration, prompt string) ([]string, error)
 	}
 	if tools := st.AgentTools(); len(tools) > 0 {
 		args = append(args, "--tools="+strings.Join(tools, ","))
+	}
+	if st.SystemPrompt != "" {
+		// omp takes a value of one line as the name of a file to read, if
+		// there is one. The line break at the end says it is the text; omp
+		// drops it.
+		args = append(args, "--system-prompt="+st.SystemPrompt+"\n")
 	}
 	if st.Model != "" {
 		args = append(args, "--model="+st.Model)

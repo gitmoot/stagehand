@@ -2,8 +2,11 @@ package modelgw
 
 import (
 	"bufio"
+	"encoding/json"
+	"fmt"
 	"io"
 	"maps"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -607,5 +610,123 @@ func TestBindErrorKeepsBothHints(t *testing.T) {
 	}
 	if msg := err.Error(); !strings.Contains(msg, "another runner") || !strings.Contains(msg, "ip_local_reserved_ports") {
 		t.Errorf("error %q: want both the competing-listener and the reservation hint", msg)
+	}
+}
+
+// A session with an output limit forwards only calls that ask for a whole
+// number of output tokens within it, unchanged; no other call reaches the
+// model, and none counts as forwarded (#139).
+func TestGatewayForwardsNoCallOverTheOutputLimit139(t *testing.T) {
+	var last string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		last = string(raw)
+	}))
+	defer up.Close()
+	addr := freeAddr(t)
+	g := newGateway(t, addr, up.URL)
+	const limit = 4096
+	token, _ := NewToken()
+	var why string
+	s, err := g.Open(token, testID, Limit{Output: limit, OverOutput: func(w string) { why = w }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	forwarded := int64(0)
+	try := func(path, encoding, body string, want bool) {
+		t.Helper()
+		last, why = "", ""
+		req, _ := http.NewRequest("POST", "http://"+addr+path, strings.NewReader(body))
+		req.Header.Set("X-Api-Key", token)
+		if encoding != "" {
+			req.Header.Set("Content-Encoding", encoding)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		status := http.StatusBadRequest
+		if want {
+			forwarded++
+			status = http.StatusOK
+			if last != body {
+				t.Errorf("%s %q reached the model as %q", path, body, last)
+			}
+		} else if last != "" || why == "" {
+			t.Errorf("%s %q: reached the model as %q, reason %q", path, body, last, why)
+		}
+		if resp.StatusCode != status || s.Requests() != forwarded {
+			t.Errorf("%s %q: %d, %d forwarded; want %d, %d", path, body, resp.StatusCode, s.Requests(), status, forwarded)
+		}
+	}
+	const p = "/v1/messages"
+	try(p+"?beta=true", "", `{"max_tokens": 4096, "messages": []}`, true)
+	try(p, "gzip", `{"max_tokens": 1}`, false)
+	try("/v1/pi/stream", "", `{"max_tokens": 1}`, false)
+	try(p+"/batches", "", `{"max_tokens": 1}`, false)
+	for _, body := range []string{
+		``, `{}`, `[]`, `null`, `{"max_tokens": null}`, `{"max_tokens": "1"}`, `{"max_tokens": 1.5}`, `{"max_tokens": 1e99}`,
+		`{"MAX_TOKENS": 1}`, `{"max_tokens": 9000, "Max_Tokens": 1}`, `{"max_tokens": 1, "max_tokens": 9000}`, `{"options": {"max_tokens": 1}}`,
+	} {
+		try(p, "", body, false)
+	}
+	rnd := rand.New(rand.NewPCG(139, 1))
+	for range 300 {
+		n := limit - 20 + rnd.Int64N(41)
+		if rnd.IntN(4) == 0 {
+			n = rnd.Int64()
+		}
+		text, _ := json.Marshal(strings.Repeat("\"max_tokens\": 1, \u2028}", rnd.IntN(4)))
+		try(p, "", fmt.Sprintf(`{"system": %s,%s"max_tokens":%d}`, text, strings.Repeat(" ", rnd.IntN(3)), n), n <= limit)
+	}
+}
+
+// A call that breaks off while it is sent breaks no limit: the session's
+// other calls go on (#139). One too large to check does.
+func TestGatewayOutputLimitAndUnreadBodies139(t *testing.T) {
+	var forwarded atomic.Int64
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { forwarded.Add(1) }))
+	defer up.Close()
+	addr := freeAddr(t)
+	g := newGateway(t, addr, up.URL)
+	token, _ := NewToken()
+	over := make(chan string, 2)
+	s, err := g.Open(token, testID, Limit{Output: 10, OverOutput: func(why string) { over <- why }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	fmt.Fprintf(conn, "POST /v1/messages HTTP/1.1\r\nHost: x\r\nX-Api-Key: %s\r\nContent-Length: 100\r\n\r\n{\"max_tokens\": 5", token)
+	conn.(*net.TCPConn).CloseWrite()
+	if _, err := io.ReadAll(conn); err != nil { // until the gateway is done with it
+		t.Fatal(err)
+	}
+	if len(over) != 0 || forwarded.Load() != 0 || s.Requests() != 0 {
+		t.Errorf("a broken upload: %d reported, %d forwarded, %d counted; want none", len(over), forwarded.Load(), s.Requests())
+	}
+
+	req, _ := http.NewRequest("POST", "http://"+addr+"/v1/messages", io.MultiReader(strings.NewReader(`{"max_tokens": 5`), strings.NewReader(strings.Repeat(" ", maxCall)), strings.NewReader("}")))
+	req.Header.Set("X-Api-Key", token)
+	if resp, err := http.DefaultClient.Do(req); err == nil { // the gateway may hang up before it has read it all
+		resp.Body.Close()
+	}
+	select {
+	case why := <-over:
+		if !strings.Contains(why, "more than") {
+			t.Errorf("reported %q", why)
+		}
+	case <-time.After(10 * time.Second):
+		t.Error("a call too large to check was not reported")
+	}
+	if forwarded.Load() != 0 {
+		t.Error("a call too large to check was sent")
 	}
 }

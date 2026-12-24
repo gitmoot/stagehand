@@ -54,6 +54,12 @@ type Request struct {
 	// OverCalls.
 	MaxCalls  int
 	OverCalls func()
+	// MaxOutput is the most output tokens one model call may ask for; 0 is no
+	// cap. Set, Model is anthropic/<id>. The backend tells omp, refuses every
+	// call that asks for more or cannot be checked, and calls OverOutput with
+	// the reason.
+	MaxOutput  int
+	OverOutput func(why string)
 	// Calls tells what the backend saw of the run's model calls. A backend
 	// that can count them calls it once in every Run, just before it
 	// returns; one that cannot never calls it.
@@ -102,6 +108,17 @@ type errOverCalls struct{ limit int }
 
 func (e errOverCalls) Error() string {
 	return fmt.Sprintf("over max_calls: omp asked for more than %d model calls (its own retries count); the agent was stopped", e.limit)
+}
+
+// errOverOutput is the cancel cause when a call was refused for the stage's
+// output limit.
+type errOverOutput struct {
+	why   string
+	limit int
+}
+
+func (e errOverOutput) Error() string {
+	return fmt.Sprintf("over max_output_tokens: omp asked for %s, the limit is %d; the call was not sent and the agent was stopped", e.why, e.limit)
 }
 
 // Execute runs one attempt of an agent stage.
@@ -174,7 +191,7 @@ func (x Executor) Execute(ctx context.Context, job stage.Job) stage.Result {
 			cancel(errOverBudget{spent: spent, limit: st.MaxCost})
 		}
 	}
-	maxCalls := st.CallLimit()
+	maxCalls, maxOutput := st.CallLimit(), st.OutputLimit()
 	used := &stage.Usage{Models: []string{}}
 	var calls modelgw.Calls
 	exitCode, runErr := x.Backend.Run(runCtx, Request{
@@ -184,6 +201,7 @@ func (x Executor) Execute(ctx context.Context, job stage.Job) stage.Result {
 		Files: files, Args: args, Model: st.Model, Track: job.Track, Release: job.Release, Stderr: logf,
 		Pipeline: job.Pipeline, RunID: job.RunID,
 		MaxCalls: maxCalls, OverCalls: func() { cancel(errOverCalls{limit: maxCalls}) },
+		MaxOutput: maxOutput, OverOutput: func(why string) { cancel(errOverOutput{why: why, limit: maxOutput}) },
 	}, onLine)
 
 	mu.Lock()
@@ -205,7 +223,8 @@ func (x Executor) Execute(ctx context.Context, job stage.Job) stage.Result {
 
 	var overBudget errOverBudget
 	var overCalls errOverCalls
-	if cause := context.Cause(runCtx); errors.As(cause, &overBudget) || errors.As(cause, &overCalls) {
+	var overOutput errOverOutput
+	if cause := context.Cause(runCtx); errors.As(cause, &overBudget) || errors.As(cause, &overCalls) || errors.As(cause, &overOutput) {
 		return finish(stage.Failed, cause.Error())
 	}
 	if ctx.Err() != nil {

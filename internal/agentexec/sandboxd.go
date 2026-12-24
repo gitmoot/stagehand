@@ -95,6 +95,12 @@ func guestModels(provider, gatewayURL string) []byte {
 	return []byte("providers:\n  " + provider + ":\n    transport: pi-native\n    baseUrl: " + gatewayURL + "\n    apiKey: ANTHROPIC_API_KEY\n")
 }
 
+// outputModels is omp's models.yml that sets how many output tokens it asks
+// for with model (anthropic/<id>). The rest of omp's model entry stays.
+func outputModels(model string, limit int) []byte {
+	return fmt.Appendf(nil, "providers:\n  anthropic:\n    modelOverrides:\n      %q:\n        maxTokens: %d\n", strings.TrimPrefix(model, "anthropic/"), limit)
+}
+
 // Sandboxd runs omp in a fresh sandboxd Firecracker VM per attempt. The VM
 // gets the input files and nothing else from the host: no environment, no
 // credentials. Its model calls go to a per-attempt run gateway that admits
@@ -150,7 +156,7 @@ func (s Sandboxd) Run(ctx context.Context, req Request, onLine func([]byte)) (in
 		return 0, err
 	}
 	gw, err := s.Gateway.Open(token, modelgw.Identity{Pipeline: req.Pipeline, RunID: req.RunID},
-		modelgw.Limit{Calls: int64(req.MaxCalls), Over: req.OverCalls})
+		modelgw.Limit{Calls: int64(req.MaxCalls), Over: req.OverCalls, Output: int64(req.MaxOutput), OverOutput: req.OverOutput})
 	if err != nil {
 		return 0, err
 	}
@@ -264,8 +270,14 @@ func (s Sandboxd) Run(ctx context.Context, req Request, onLine func([]byte)) (in
 		"ANTHROPIC_API_KEY":   token,
 		"NO_PROXY":            "10.0.2.2,127.0.0.1,localhost",
 	}
+	var models []byte
 	if provider != "" {
-		if err := s.Client.Upload(ctx, sb, path.Join(guestAgentDir, "models.yml"), guestModels(provider, s.GuestGatewayURL)); err != nil {
+		models = guestModels(provider, s.GuestGatewayURL)
+	} else if req.MaxOutput > 0 {
+		models = outputModels(req.Model, req.MaxOutput)
+	}
+	if models != nil {
+		if err := s.Client.Upload(ctx, sb, path.Join(guestAgentDir, "models.yml"), models); err != nil {
 			return 0, err
 		}
 	}
