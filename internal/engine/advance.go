@@ -109,16 +109,7 @@ func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, 
 		}
 	}
 
-	// The stage a usage limit ended, and when that limit does (the latest, if
-	// several). The run records it however it ends: the pipeline's slots before
-	// then are skipped.
-	var limitStage string
-	var until *time.Time
-	for _, st := range stages {
-		if (st.State == store.StageSkipped || st.State == store.StageFailed) && st.LimitedUntil != nil && (until == nil || st.LimitedUntil.After(*until)) {
-			limitStage, until = st.StageID, st.LimitedUntil
-		}
-	}
+	until := e.limitInForce(run, latest)
 
 	running := 0
 	for _, st := range stages {
@@ -249,7 +240,7 @@ func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, 
 	}
 	if allOK {
 		e.Log.Info("run succeeded", "run", run.ID, "continued_past", len(passed))
-		if err := e.Store.FinishRun(ctx, run.ID, store.RunSucceeded, "", "", nil, e.now()); err != nil {
+		if err := e.Store.FinishRun(ctx, run.ID, store.RunSucceeded, "", "", until, e.now()); err != nil {
 			return false, err
 		}
 		if run.EventID != 0 {
@@ -263,10 +254,16 @@ func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, 
 	}
 	final := store.RunBlocked
 	var haltStage, haltReason string
-	// A usage limit ends the run skipped only if nothing else needs attention:
-	// a failed or blocked stage keeps the run failed or blocked, and resumable.
+	// The stage a usage limit skipped, and when that limit ends (the latest, if
+	// several). The run ends skipped only if nothing else needs attention: a
+	// failed or blocked stage keeps the run failed or blocked, and resumable.
+	var limitStage string
+	var skippedUntil time.Time
 	needsAttention := false
 	for _, st := range stages {
+		if st.State == store.StageSkipped && st.LimitedUntil != nil && st.LimitedUntil.After(skippedUntil) {
+			limitStage, skippedUntil = st.StageID, *st.LimitedUntil
+		}
 		if passed[st.StageID] {
 			continue
 		}
@@ -279,7 +276,7 @@ func (e *Engine) advance(ctx context.Context, run store.Run, start bool) (bool, 
 		}
 	}
 	if !needsAttention && limitStage != "" {
-		reason := store.UsageLimitReason(*until)
+		reason := store.UsageLimitReason(skippedUntil)
 		for i := range stages {
 			if stages[i].State == store.StagePending {
 				if err := e.foldStage(ctx, &stages[i], store.StageSkipped, "not run: "+reason, nil, nil); err != nil {
@@ -573,6 +570,23 @@ func latestAttempts(attempts []store.Attempt) map[string]store.Attempt {
 		}
 	}
 	return latest
+}
+
+// limitInForce is when the latest usage limit ends that stopped the newest
+// attempt of a stage of run and is not over yet, or nil. The run records it
+// however it ends, and the pipeline's slots before then are skipped. A stage
+// that ran again after its limit shows that the limit no longer holds.
+func (e *Engine) limitInForce(run store.Run, latest map[string]store.Attempt) *time.Time {
+	if run.EventID != 0 {
+		return nil // an event run says nothing about the schedule
+	}
+	var until *time.Time
+	for _, a := range latest {
+		if a.State == store.AttemptLimited && a.LimitedUntil != nil && a.LimitedUntil.After(e.now()) && (until == nil || a.LimitedUntil.After(*until)) {
+			until = a.LimitedUntil
+		}
+	}
+	return until
 }
 
 // continuedPast is the stages that failed with on_fail: continue. For the
