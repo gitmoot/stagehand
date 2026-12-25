@@ -115,15 +115,15 @@ func newProxy(upstream *url.URL, prepare func(*http.Request)) *httputil.ReverseP
 	}
 }
 
-// forward passes a request on through p, one call per connection. On a
+// serve serves a proxy's handler on ln, one call per connection. On a
 // connection it keeps, Go's HTTP/1 server closes a request's body when it
 // writes the answer's head. The transport may still be doing its last read of
 // that body: the read fails and the answer is cut (#158). EnableFullDuplex
 // would prevent that too, but the server then panics after an answer to a body
 // that was not read to its end (golang/go#68560).
-func forward(p *httputil.ReverseProxy, w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Connection", "close")
-	p.ServeHTTP(w, r)
+func serve(srv *http.Server, ln net.Listener) error {
+	srv.SetKeepAlivesEnabled(false)
+	return srv.Serve(ln)
 }
 
 func checkLoopback(addr string) error {
@@ -472,13 +472,13 @@ func (g *Gateway) bind() error {
 			defer cancel()
 			stop := context.AfterFunc(s.ctx, cancel)
 			defer stop()
-			forward(s.proxy, w, r.WithContext(ctx))
+			s.proxy.ServeHTTP(w, r.WithContext(ctx))
 		}),
 	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_ = srv.Serve(ln)
+		_ = serve(srv, ln)
 	}()
 	g.srv, g.ln, g.done = srv, ln, done
 	return nil
@@ -641,7 +641,7 @@ func (c CredentialProxy) Handler() http.Handler {
 		if c.Log != nil {
 			c.Log.Info("gateway-proxy", "method", r.Method, "path", r.URL.Path, "remote", r.RemoteAddr)
 		}
-		forward(proxy, w, r.WithContext(context.WithValue(r.Context(), tokenKey{}, token)))
+		proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), tokenKey{}, token)))
 	})
 }
 
@@ -686,7 +686,7 @@ func ServeCredentialProxy(ctx context.Context, listen string, c CredentialProxy)
 	if c.Log != nil {
 		c.Log.Info("gateway-proxy listening", "addr", ln.Addr().String(), "upstream", c.Upstream.String())
 	}
-	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	if err := serve(srv, ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
 	return nil

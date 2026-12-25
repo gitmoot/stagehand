@@ -2,6 +2,7 @@ package modelgw
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -384,6 +385,7 @@ func TestAnswerThatStartsBeforeTheBodyEnds158(t *testing.T) {
 			t.Error(err)
 		}
 		io.ReadFull(r.Body, make([]byte, len(first)))
+		w.WriteHeader(http.StatusEarlyHints) // makes ReverseProxy forget the headers set before it (#160)
 		w.WriteHeader(http.StatusOK)
 		w.(http.Flusher).Flush()
 		got, err := io.ReadAll(r.Body)
@@ -395,12 +397,32 @@ func TestAnswerThatStartsBeforeTheBodyEnds158(t *testing.T) {
 	if err := os.WriteFile(tokenFile, []byte("token\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	proxy := httptest.NewServer(CredentialProxy{TokenFile: tokenFile, Upstream: u}.Handler())
-	defer proxy.Close()
+	proxy := freeAddr(t)
+	served := make(chan error)
+	ctx, stop := context.WithCancel(t.Context())
+	go func() { served <- ServeCredentialProxy(ctx, proxy, CredentialProxy{TokenFile: tokenFile, Upstream: u}) }()
+	defer func() {
+		stop()
+		if err := <-served; err != nil {
+			t.Error(err)
+		}
+	}()
+	for { // until it listens
+		c, err := net.Dial("tcp", proxy)
+		if err == nil {
+			c.Close()
+			break
+		}
+		select {
+		case err := <-served:
+			t.Fatal(err)
+		case <-time.After(time.Millisecond):
+		}
+	}
 	addr := freeAddr(t)
 	mustOpen(t, newGateway(t, addr, up.URL), token)
 
-	for name, target := range map[string]string{"gateway-proxy": proxy.URL, "run gateway": "http://" + addr} {
+	for name, target := range map[string]string{"gateway-proxy": proxy, "run gateway": addr} {
 		t.Run(name, func(t *testing.T) {
 			body, send := io.Pipe()
 			started := make(chan struct{})
@@ -415,10 +437,10 @@ func TestAnswerThatStartsBeforeTheBodyEnds158(t *testing.T) {
 				io.WriteString(send, rest)
 				send.Close()
 			}()
-			req, _ := http.NewRequest("POST", target+"/v1/messages", body)
+			req, _ := http.NewRequest("POST", "http://"+target+"/v1/messages", body)
 			req.ContentLength = int64(len(first + rest))
 			req.Header.Set("X-Api-Key", token)
-			tr := &http.Transport{} // connections are kept: with "Connection: close" the server leaves the body alone
+			tr := &http.Transport{} // offers to keep the connection
 			defer tr.CloseIdleConnections()
 			resp, err := (&http.Client{Transport: tr}).Do(req)
 			close(started)

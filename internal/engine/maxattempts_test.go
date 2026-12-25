@@ -48,6 +48,9 @@ func TestMaxAttemptsOneIsOneAttempt137(t *testing.T) {
 				if d.State != want || d.HaltStage != "r" || (d.LimitedUntil != nil) != recorded {
 					t.Fatalf("run %s at %q (%s), limited until %v; want %s at r, limit recorded: %v", d.State, d.HaltStage, d.HaltReason, d.LimitedUntil, want, recorded)
 				}
+				if st := stageOf(t, d, "r"); (st.LimitedUntil != nil) != strings.HasPrefix(step, "limit") {
+					t.Errorf("stage r limited until %v after %s", st.LimitedUntil, step)
+				}
 				if strings.HasPrefix(step, "limit") && !(strings.Contains(d.HaltReason, "usage limit") && strings.Contains(d.HaltReason, "max_attempts 1 reached")) {
 					t.Errorf("halt reason %q names neither the limit nor the cap", d.HaltReason)
 				}
@@ -328,11 +331,15 @@ func TestResumedRunKeepsALimitInForce150(t *testing.T) {
 	}
 }
 
-// Only a rerun that got as far as an answer clears a limit in force.
+// A rerun that was deferred, cancelled or interrupted does not clear a limit in
+// force.
 func TestRerunThatShowsNothingKeepsTheLimit155(t *testing.T) {
 	ctx := context.Background()
-	for second, keeps := range map[string]bool{"ok": false, "blocked": false, "defer": true, "hang": true} {
-		h := newLimitHarness(t, map[string][]string{"u": {"limit-long", second}, "b": {"fail", "ok"}})
+	for _, c := range []struct{ second, end string }{
+		{"ok", ""}, {"blocked", ""}, {"defer", "cancel"}, {"hang", "cancel"}, {"hang", "stop the runner"},
+	} {
+		keeps := c.end != ""
+		h := newLimitHarness(t, map[string][]string{"u": {"limit-long", c.second}, "b": {"fail", "ok"}})
 		h.add("name: p\nstages:\n"+agentStage("u", "")+"  - {id: b, cmd: x}\n", false)
 		id := h.start("p")
 		limited := h.runToEnd(id).LimitedUntil
@@ -343,18 +350,23 @@ func TestRerunThatShowsNothingKeepsTheLimit155(t *testing.T) {
 			t.Fatal(err)
 		}
 		if keeps {
+			loop, stop := context.WithCancel(ctx)
 			go func() {
 				for h.ex.callCount("u") < 2 {
 					time.Sleep(time.Millisecond)
 				}
-				if err := h.eng.Cancel(ctx, id); err != nil {
+				if c.end == "stop the runner" {
+					stop()
+				} else if err := h.eng.Cancel(ctx, id); err != nil {
 					t.Error(err)
 				}
 			}()
+			h.eng.Loop(loop, LoopOptions{Only: map[int64]bool{id: true}, UntilIdle: true})
+			stop()
 		}
 		d := h.runToEnd(id)
 		if got := d.LimitedUntil; (got != nil) != keeps || keeps && !got.Equal(*limited) {
-			t.Errorf("rerun %s, run %s: limit %v, want kept %v (%v)", second, d.State, got, keeps, limited)
+			t.Errorf("rerun %+v, run %s: limit %v, want kept %v (%v)", c, d.State, got, keeps, limited)
 		}
 	}
 }
