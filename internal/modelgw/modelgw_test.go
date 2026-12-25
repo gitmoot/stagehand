@@ -375,6 +375,64 @@ func TestGatewayHoldsThePortOnlyWhileSessionsAreOpen(t *testing.T) {
 	}
 }
 
+// An answer that starts while the request's body is still under way must not
+// be cut: the proxy goes on sending the body (#158).
+func TestAnswerThatStartsBeforeTheBodyEnds158(t *testing.T) {
+	const first, rest, token = "first half,", "second half", "0123456789abcdef0123456789abcdef"
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := http.NewResponseController(w).EnableFullDuplex(); err != nil {
+			t.Error(err)
+		}
+		io.ReadFull(r.Body, make([]byte, len(first)))
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		got, err := io.ReadAll(r.Body)
+		fmt.Fprintf(w, "%s %v", got, err)
+	}))
+	defer up.Close()
+	u, _ := url.Parse(up.URL)
+	tokenFile := filepath.Join(t.TempDir(), "gw.token")
+	if err := os.WriteFile(tokenFile, []byte("token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	proxy := httptest.NewServer(CredentialProxy{TokenFile: tokenFile, Upstream: u}.Handler())
+	defer proxy.Close()
+	addr := freeAddr(t)
+	mustOpen(t, newGateway(t, addr, up.URL), token)
+
+	for name, target := range map[string]string{"gateway-proxy": proxy.URL, "run gateway": "http://" + addr} {
+		t.Run(name, func(t *testing.T) {
+			body, send := io.Pipe()
+			started := make(chan struct{})
+			go func() {
+				io.WriteString(send, first)
+				select {
+				case <-started:
+				case <-time.After(5 * time.Second):
+					// The server drains the body itself, in a race with the transport.
+					t.Error("the answer was held back until the body ended")
+				}
+				io.WriteString(send, rest)
+				send.Close()
+			}()
+			req, _ := http.NewRequest("POST", target+"/v1/messages", body)
+			req.ContentLength = int64(len(first + rest))
+			req.Header.Set("X-Api-Key", token)
+			tr := &http.Transport{} // connections are kept: with "Connection: close" the server leaves the body alone
+			defer tr.CloseIdleConnections()
+			resp, err := (&http.Client{Transport: tr}).Do(req)
+			close(started)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if got, err := io.ReadAll(resp.Body); err != nil || string(got) != rest+" <nil>" {
+				t.Errorf("answer %q, %v; want the upstream to get the whole body and the answer to arrive whole", got, err)
+			}
+		})
+	}
+}
+
 func TestCredentialProxyReplacesCredentials(t *testing.T) {
 	got := make(chan seen, 2)
 	up := upstream(t, got)
