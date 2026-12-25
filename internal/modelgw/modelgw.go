@@ -115,6 +115,17 @@ func newProxy(upstream *url.URL, prepare func(*http.Request)) *httputil.ReverseP
 	}
 }
 
+// forward passes a request on through p, one call per connection. On a
+// connection it keeps, Go's HTTP/1 server closes a request's body when it
+// writes the answer's head. The transport may still be doing its last read of
+// that body: the read fails and the answer is cut (#158). EnableFullDuplex
+// would prevent that too, but the server then panics after an answer to a body
+// that was not read to its end (golang/go#68560).
+func forward(p *httputil.ReverseProxy, w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Connection", "close")
+	p.ServeHTTP(w, r)
+}
+
 func checkLoopback(addr string) error {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -458,7 +469,7 @@ func (g *Gateway) bind() error {
 			defer cancel()
 			stop := context.AfterFunc(s.ctx, cancel)
 			defer stop()
-			s.proxy.ServeHTTP(w, r.WithContext(ctx))
+			forward(s.proxy, w, r.WithContext(ctx))
 		}),
 	}
 	done := make(chan struct{})
@@ -621,7 +632,7 @@ func (c CredentialProxy) Handler() http.Handler {
 		if c.Log != nil {
 			c.Log.Info("gateway-proxy", "method", r.Method, "path", r.URL.Path, "remote", r.RemoteAddr)
 		}
-		proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), tokenKey{}, token)))
+		forward(proxy, w, r.WithContext(context.WithValue(r.Context(), tokenKey{}, token)))
 	})
 }
 
