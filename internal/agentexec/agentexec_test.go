@@ -3,8 +3,10 @@ package agentexec
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -213,6 +215,54 @@ func TestInputMustBeARegularFile(t *testing.T) {
 				t.Errorf("the log holds the outside file:\n%s", log)
 			}
 		})
+	}
+}
+
+// chattyBackend writes to stderr after every event, now and then without an
+// end of line.
+type chattyBackend struct{ lines []string }
+
+func (b chattyBackend) Run(_ context.Context, req Request, onLine func([]byte)) (int, error) {
+	for i, l := range b.lines {
+		onLine([]byte(l))
+		if i%2 == 0 {
+			io.WriteString(req.Stderr, "omp: a warning\n")
+		} else {
+			io.WriteString(req.Stderr, "omp: half a")
+			io.WriteString(req.Stderr, " warning")
+		}
+	}
+	return 0, nil
+}
+
+// Whoever reads an attempt's log finds every event of omp whole and in order,
+// also when omp writes to stderr between two events.
+func TestStderrDoesNotCutEventsInTheLog(t *testing.T) {
+	// Shorter and longer than the log's buffer.
+	lines := []string{msg("a", 0), msg(strings.Repeat("b", 3000), 0), msg(strings.Repeat("c", 3000), 0),
+		msg(strings.Repeat("d", 9000), 0), msg(`{"ok":true}`, 0.1), end}
+	job := newJob(t, 1)
+	if res := (Executor{Backend: chattyBackend{lines}}).Execute(context.Background(), job); res.Outcome != stage.Succeeded {
+		t.Fatalf("%s: %s", res.Outcome, res.Summary)
+	}
+	raw, err := os.ReadFile(job.LogPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var events, rest []string
+	for _, l := range strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n") {
+		if json.Valid([]byte(l)) {
+			events = append(events, l)
+		} else {
+			rest = append(rest, l)
+		}
+	}
+	if !slices.Equal(events, lines) {
+		t.Errorf("%d whole events in the log, want %d", len(events), len(lines))
+	}
+	if n := len(rest); n != len(lines)+1 || rest[0] != "omp: a warning" || rest[1] != "omp: half a warning" ||
+		!strings.HasPrefix(rest[n-1], "stagehand: succeeded: ") {
+		t.Errorf("other lines: %.60q", rest)
 	}
 }
 

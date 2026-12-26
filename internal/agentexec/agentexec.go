@@ -124,6 +124,47 @@ func (e errOverOutput) Error() string {
 	return fmt.Sprintf("over max_output_tokens: omp asked for %s, the limit is %d; the call was not sent and the agent was stopped", e.why, e.limit)
 }
 
+// runLog is an attempt's log while omp runs. omp's events and its stderr share
+// it, so each event stays a line of its own, whatever arrives in between.
+type runLog struct {
+	mu  sync.Mutex
+	buf *bufio.Writer
+	// open is set while the last line, from stderr, has no end yet.
+	open bool
+}
+
+// line writes one whole line.
+func (l *runLog) line(p []byte) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.open {
+		l.buf.WriteByte('\n')
+		l.open = false
+	}
+	l.buf.Write(p)
+	l.buf.WriteByte('\n')
+}
+
+// Write takes stderr as it comes, and lets a reader of the log see it at once.
+func (l *runLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(p) > 0 {
+		l.open = p[len(p)-1] != '\n'
+	}
+	n, err := l.buf.Write(p)
+	if err != nil {
+		return n, err
+	}
+	return n, l.buf.Flush()
+}
+
+func (l *runLog) flush() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	_ = l.buf.Flush()
+}
+
 // Execute runs one attempt of an agent stage.
 func (x Executor) Execute(ctx context.Context, job stage.Job) stage.Result {
 	now := time.Now
@@ -196,12 +237,11 @@ func (x Executor) Execute(ctx context.Context, job stage.Job) stage.Result {
 		mu     sync.Mutex
 		stream omp.Stream
 	)
-	streamLog := bufio.NewWriter(logf)
+	log := &runLog{buf: bufio.NewWriter(logf)}
 	onLine := func(line []byte) {
 		mu.Lock()
 		defer mu.Unlock()
-		streamLog.Write(line)
-		streamLog.WriteByte('\n')
+		log.line(line)
 		stream.Feed(line)
 		if spent := stream.Cost(); spent > st.MaxCost {
 			cancel(errOverBudget{spent: spent, limit: st.MaxCost})
@@ -215,7 +255,7 @@ func (x Executor) Execute(ctx context.Context, job stage.Job) stage.Result {
 			calls, used.ModelCalls, used.Models = c, &c.Forwarded, append(used.Models, c.Models...)
 			used.AnsweredBy, used.ProviderRequests = append(used.AnsweredBy, c.AnsweredBy...), c.ProviderRequests()
 		},
-		Files: files, Args: args, Model: st.Model, Track: job.Track, Release: job.Release, Stderr: logf,
+		Files: files, Args: args, Model: st.Model, Track: job.Track, Release: job.Release, Stderr: log,
 		Pipeline: job.Pipeline, RunID: job.RunID, NoWeb: st.NoWeb(),
 		MaxCalls: maxCalls, OverCalls: func() { cancel(errOverCalls{limit: maxCalls}) },
 		MaxOutput: maxOutput, OverOutput: func(why string) { cancel(errOverOutput{why: why, limit: maxOutput}) },
@@ -223,7 +263,7 @@ func (x Executor) Execute(ctx context.Context, job stage.Job) stage.Result {
 
 	mu.Lock()
 	defer mu.Unlock()
-	_ = streamLog.Flush()
+	defer log.flush()
 	in, out := stream.Tokens()
 	// A refused call used nothing. Any other call without an answer that
 	// states its usage (cut off, or made by a tool) makes the totals too low.
@@ -234,7 +274,7 @@ func (x Executor) Execute(ctx context.Context, job stage.Job) stage.Result {
 	}
 	finish := func(outcome stage.Outcome, summary string) stage.Result {
 		res.Outcome, res.Summary = outcome, summary
-		fmt.Fprintf(logf, "stagehand: %s: %s (cost %.4f, %d assistant messages)\n", outcome, summary, res.Cost, stream.Messages())
+		log.line(fmt.Appendf(nil, "stagehand: %s: %s (cost %.4f, %d assistant messages)", outcome, summary, res.Cost, stream.Messages()))
 		return res
 	}
 
