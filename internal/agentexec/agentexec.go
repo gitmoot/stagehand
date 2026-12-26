@@ -125,12 +125,30 @@ func (e errOverOutput) Error() string {
 }
 
 // runLog is an attempt's log while omp runs. omp's events and its stderr share
-// it, so each event stays a line of its own, whatever arrives in between.
+// it, so each event stays a line of its own, whatever arrives in between. A
+// failed write loses only what it held: neither omp nor its stage may fail
+// because of the log (#168).
 type runLog struct {
 	mu  sync.Mutex
+	to  io.Writer
 	buf *bufio.Writer
 	// open is set while the last line, from stderr, has no end yet.
 	open bool
+}
+
+func newRunLog(to io.Writer) *runLog { return &runLog{to: to, buf: bufio.NewWriter(to)} }
+
+// put adds p. A bufio.Writer refuses everything after an error, so it starts
+// anew then, on a new line.
+func (l *runLog) put(p []byte, flush bool) {
+	_, err := l.buf.Write(p)
+	if err == nil && flush {
+		err = l.buf.Flush()
+	}
+	if err != nil {
+		l.buf.Reset(l.to)
+		l.open = true
+	}
 }
 
 // line writes one whole line.
@@ -138,11 +156,11 @@ func (l *runLog) line(p []byte) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.open {
-		l.buf.WriteByte('\n')
 		l.open = false
+		l.put([]byte{'\n'}, false)
 	}
-	l.buf.Write(p)
-	l.buf.WriteByte('\n')
+	l.put(p, false)
+	l.put([]byte{'\n'}, false)
 }
 
 // Write takes stderr as it comes, and lets a reader of the log see it at once.
@@ -152,17 +170,14 @@ func (l *runLog) Write(p []byte) (int, error) {
 	if len(p) > 0 {
 		l.open = p[len(p)-1] != '\n'
 	}
-	n, err := l.buf.Write(p)
-	if err != nil {
-		return n, err
-	}
-	return n, l.buf.Flush()
+	l.put(p, true)
+	return len(p), nil
 }
 
 func (l *runLog) flush() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	_ = l.buf.Flush()
+	l.put(nil, true)
 }
 
 // Execute runs one attempt of an agent stage.
@@ -237,7 +252,7 @@ func (x Executor) Execute(ctx context.Context, job stage.Job) stage.Result {
 		mu     sync.Mutex
 		stream omp.Stream
 	)
-	log := &runLog{buf: bufio.NewWriter(logf)}
+	log := newRunLog(logf)
 	onLine := func(line []byte) {
 		mu.Lock()
 		defer mu.Unlock()

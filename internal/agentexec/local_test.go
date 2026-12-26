@@ -57,6 +57,19 @@ exit 0`)
 	}
 }
 
+// omp's work does not depend on its log: with a full disk it still ends well.
+func TestLocalSucceedsWhenTheLogCannotBeWritten(t *testing.T) {
+	bin := fakeOmp(t, `echo "a warning" >&2
+echo "a second one" >&2
+printf '%s\n' '`+msg(`{"ok":true}`, 0.1)+`' '`+end+`'`)
+	job := newJob(t, 1)
+	job.LogPath = "/dev/full"
+	be := Local{Omp: bin, Dir: t.TempDir(), Env: []string{"PATH=/usr/bin:/bin"}}
+	if res := (Executor{Backend: be}).Execute(context.Background(), job); res.Outcome != stage.Succeeded {
+		t.Errorf("%s: %s", res.Outcome, res.Summary)
+	}
+}
+
 // The local executor cannot count model calls, so it must not run a stage
 // that relies on the cap.
 func TestLocalRefusesMaxCalls119(t *testing.T) {

@@ -266,6 +266,35 @@ func TestStderrDoesNotCutEventsInTheLog(t *testing.T) {
 	}
 }
 
+// onceFull fails one write, as a disk that was full for a moment.
+type onceFull struct {
+	strings.Builder
+	failed bool
+}
+
+func (w *onceFull) Write(p []byte) (int, error) {
+	if !w.failed {
+		w.failed = true
+		return 0, io.ErrShortWrite
+	}
+	return w.Builder.Write(p)
+}
+
+// A failed log write loses what it held, and nothing after it (#168).
+func TestLogGoesOnAfterAFailedWrite(t *testing.T) {
+	var to onceFull
+	log := newRunLog(&to)
+	if n, err := io.WriteString(log, "lost\n"); n != 5 || err != nil {
+		t.Errorf("stderr's writer got %d, %v; that stops omp", n, err)
+	}
+	log.line([]byte(`{"kept":1}`))
+	io.WriteString(log, "warning\n")
+	log.flush()
+	if got := strings.TrimLeft(to.String(), "\n"); got != "{\"kept\":1}\nwarning\n" {
+		t.Errorf("log: %q", got)
+	}
+}
+
 // promptFor runs a stage with the given tools and one input, and returns
 // what the backend got.
 func promptFor(t *testing.T, tools []string, input string) (stage.Result, Request, string) {
