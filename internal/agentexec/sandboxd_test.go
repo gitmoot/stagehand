@@ -67,6 +67,10 @@ type fakeSandboxd struct {
 	tags        []string   // the tag of each omp Start ("" if untagged)
 	connects    [][2]int64 // stdout and stderr offsets of each Connect
 	ompStreams  int        // omp streams served (Start and Connect)
+	// internet is the value GET /sandboxes/{id} gives allowInternetAccess, as
+	// JSON; "" leaves the field out. getStatus, if set, answers that instead.
+	internet  string
+	getStatus int
 }
 
 type fakeCut struct {
@@ -126,6 +130,19 @@ func (f *fakeSandboxd) handler() http.Handler {
 		}
 		f.mu.Unlock()
 		json.NewEncoder(w).Encode(out)
+	})
+	mux.HandleFunc("GET /sandboxes/{id}", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.getStatus != 0 {
+			http.Error(w, "no", f.getStatus)
+			return
+		}
+		body := map[string]any{"sandboxID": r.PathValue("id")}
+		if f.internet != "" {
+			body["allowInternetAccess"] = json.RawMessage(f.internet)
+		}
+		json.NewEncoder(w).Encode(body)
 	})
 	mux.HandleFunc("DELETE /sandboxes/{id}", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()

@@ -220,6 +220,7 @@ func (s Sandboxd) Run(ctx context.Context, req Request, onLine func([]byte)) (in
 	sb, err := s.Client.Create(createCtx, sandboxd.CreateRequest{
 		TemplateID: s.Template,
 		Timeout:    ttl,
+		NoInternet: req.NoWeb,
 		Metadata: map[string]string{
 			"job_id": jobID, "attempt": "1", "lifecycle_generation": "0", "owner": "stagehand",
 		},
@@ -248,6 +249,18 @@ func (s Sandboxd) Run(ctx context.Context, req Request, onLine func([]byte)) (in
 	}
 	if req.Stderr != nil {
 		fmt.Fprintf(req.Stderr, "stagehand: sandbox %s (template %s)\n", sb.ID, s.Template)
+	}
+
+	if req.NoWeb {
+		// Only a VM that reads back exactly false has no internet: a server
+		// that dropped the request, or does not know the field, says nothing.
+		got, err := s.Client.Get(ctx, sb.ID)
+		if err != nil {
+			return 0, fmt.Errorf("web: false: could not confirm that the VM has no internet: %w", err)
+		}
+		if got.AllowInternetAccess == nil || *got.AllowInternetAccess {
+			return 0, errors.New("web: false: sandboxd does not confirm that the VM has no internet; the agent was not started")
+		}
 	}
 
 	var setupOut bytes.Buffer

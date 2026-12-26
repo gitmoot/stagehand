@@ -73,6 +73,22 @@ func TestEmptyToolsListGrantsNone(t *testing.T) {
 	}
 }
 
+func TestWebFalseTakesTheInternetAway163(t *testing.T) {
+	for line, want := range map[string]bool{
+		"":                false,
+		"    web: true\n": false,
+		"    tools: [read, grep]\n    web: false\n": true,
+		"    tools: []\n    web: false\n":           true,
+	} {
+		s, err := Load([]byte("name: p\nstages:\n  - id: a\n    agent: omp\n    prompt: x\n    output: o.json\n    max_cost: 1\n    timeout: 1m\n" + line))
+		if err != nil {
+			t.Errorf("%q: %v", line, err)
+		} else if got := s.Stages[0].NoWeb(); got != want {
+			t.Errorf("%q: NoWeb %v, want %v", line, got, want)
+		}
+	}
+}
+
 func TestInvalidSpecs(t *testing.T) {
 	cases := []struct {
 		name, yaml, want string
@@ -123,6 +139,10 @@ func TestInvalidSpecs(t *testing.T) {
 		{"max_output_tokens with model anthropic/claude-opus-5-6:high", "name: p\nstages:\n  - {id: a, agent: omp, model: 'anthropic/claude-opus-5-6:high', prompt: x, output: o.json, max_cost: 1, timeout: 1m, max_output_tokens: 9}\n", "needs model: anthropic/<model>"},
 		{"max_output_tokens with model anthropic/*", "name: p\nstages:\n  - {id: a, agent: omp, model: 'anthropic/*', prompt: x, output: o.json, max_cost: 1, timeout: 1m, max_output_tokens: 9}\n", "needs model: anthropic/<model>"},
 		{"max_output_tokens with model claude-opus-5-6", "name: p\nstages:\n  - {id: a, agent: omp, model: 'claude-opus-5-6', prompt: x, output: o.json, max_cost: 1, timeout: 1m, max_output_tokens: 9}\n", "needs model: anthropic/<model>"},
+		{"web false with the default tools", "name: p\nstages:\n  - {id: a, agent: omp, prompt: x, output: o.json, max_cost: 1, timeout: 1m, web: false}\n", "web: false does not go with the web_search tool"},
+		{"web false with web_search", "name: p\nstages:\n  - {id: a, agent: omp, prompt: x, output: o.json, max_cost: 1, timeout: 1m, tools: [read, web_search], web: false}\n", "web: false does not go with the web_search tool"},
+		{"web without a value", "name: p\nstages:\n  - {id: a, agent: omp, prompt: x, output: o.json, max_cost: 1, timeout: 1m, tools: [read], web: }\n", "web has no value"},
+		{"web on a shell stage", "name: p\nstages:\n  - {id: a, cmd: 'true', web: false}\n", "web is only for agent stages"},
 		{"max_output_tokens on a shell stage", "name: p\nstages:\n  - {id: a, cmd: 'true', max_output_tokens: 1}\n", "max_output_tokens is only for agent stages"},
 		{"system_prompt on a shell stage", "name: p\nstages:\n  - {id: a, cmd: 'true', system_prompt: x}\n", "system_prompt is only for agent stages"},
 		{"ancient anchor", "name: p\nschedule: {interval: 1h, at: '1700-01-01T00:00:00Z'}\nstages:\n  - {id: a, cmd: x}\n", "between 2000"},

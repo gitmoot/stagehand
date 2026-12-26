@@ -48,6 +48,9 @@ type Sandbox struct {
 	AccessToken string            `json:"envdAccessToken"`
 	TemplateID  string            `json:"templateID"`
 	Metadata    map[string]string `json:"metadata"`
+	// AllowInternetAccess is set by Get: false is a VM without internet, nil
+	// a server that does not say.
+	AllowInternetAccess *bool `json:"allowInternetAccess"`
 }
 
 // maxListPages bounds List so a misbehaving server cannot loop it forever.
@@ -137,6 +140,9 @@ type CreateRequest struct {
 	TemplateID string
 	Timeout    time.Duration
 	Metadata   map[string]string
+	// NoInternet asks for a VM that reaches only the host port. A server that
+	// cannot do it should refuse; Get tells what the VM really has.
+	NoInternet bool
 }
 
 // Ping reports whether anything answers HTTP at BaseURL; any status will do.
@@ -160,9 +166,13 @@ func (c *Client) Create(ctx context.Context, r CreateRequest) (Sandbox, error) {
 	if secs < 1 {
 		secs = 1
 	}
-	body, _ := json.Marshal(map[string]any{
+	create := map[string]any{
 		"templateID": r.TemplateID, "timeout": secs, "autoPause": false, "secure": true, "metadata": r.Metadata,
-	})
+	}
+	if r.NoInternet {
+		create["allow_internet_access"] = false
+	}
+	body, _ := json.Marshal(create)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/sandboxes", bytes.NewReader(body))
 	if err != nil {
 		return Sandbox{}, err
@@ -185,6 +195,32 @@ func (c *Client) Create(ctx context.Context, r CreateRequest) (Sandbox, error) {
 	var sb Sandbox
 	if err := json.Unmarshal(raw, &sb); err != nil || sb.ID == "" || sb.AccessToken == "" {
 		return Sandbox{}, fmt.Errorf("sandboxd create: unexpected response %q", truncate(raw))
+	}
+	return sb, nil
+}
+
+// Get returns one VM as the instance has it. It carries no AccessToken.
+func (c *Client) Get(ctx context.Context, id string) (Sandbox, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+"/sandboxes/"+url.PathEscape(id), nil)
+	if err != nil {
+		return Sandbox{}, err
+	}
+	req.Header.Set("X-API-Key", c.APIKey)
+	resp, err := c.http().Do(req)
+	if err != nil {
+		return Sandbox{}, fmt.Errorf("sandboxd get %s: %w", id, err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return Sandbox{}, fmt.Errorf("sandboxd get %s: %w", id, err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return Sandbox{}, &HTTPError{Op: "get", Status: resp.StatusCode, Body: truncate(raw)}
+	}
+	var sb Sandbox
+	if err := json.Unmarshal(raw, &sb); err != nil || sb.ID != id {
+		return Sandbox{}, fmt.Errorf("sandboxd get %s: unexpected response %q", id, truncate(raw))
 	}
 	return sb, nil
 }

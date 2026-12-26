@@ -60,6 +60,9 @@ type Request struct {
 	// the reason.
 	MaxOutput  int
 	OverOutput func(why string)
+	// NoWeb is a stage with web: false: omp must not start unless the backend
+	// confirmed that it cannot reach the internet.
+	NoWeb bool
 	// Calls tells what the backend saw of the run's model calls. A backend
 	// that can count them calls it once in every Run, just before it
 	// returns; one that cannot never calls it.
@@ -200,7 +203,7 @@ func (x Executor) Execute(ctx context.Context, job stage.Job) stage.Result {
 			used.AnsweredBy, used.ProviderRequests = append(used.AnsweredBy, c.AnsweredBy...), c.ProviderRequests()
 		},
 		Files: files, Args: args, Model: st.Model, Track: job.Track, Release: job.Release, Stderr: logf,
-		Pipeline: job.Pipeline, RunID: job.RunID,
+		Pipeline: job.Pipeline, RunID: job.RunID, NoWeb: st.NoWeb(),
 		MaxCalls: maxCalls, OverCalls: func() { cancel(errOverCalls{limit: maxCalls}) },
 		MaxOutput: maxOutput, OverOutput: func(why string) { cancel(errOverOutput{why: why, limit: maxOutput}) },
 	}, onLine)
