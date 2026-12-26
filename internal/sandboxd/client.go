@@ -48,9 +48,6 @@ type Sandbox struct {
 	AccessToken string            `json:"envdAccessToken"`
 	TemplateID  string            `json:"templateID"`
 	Metadata    map[string]string `json:"metadata"`
-	// AllowInternetAccess is set by Get: false is a VM without internet, nil
-	// a server that does not say.
-	AllowInternetAccess *bool `json:"allowInternetAccess"`
 }
 
 // maxListPages bounds List so a misbehaving server cannot loop it forever.
@@ -141,7 +138,7 @@ type CreateRequest struct {
 	Timeout    time.Duration
 	Metadata   map[string]string
 	// NoInternet asks for a VM that reaches only the host port. A server that
-	// cannot do it should refuse; Get tells what the VM really has.
+	// cannot do it should refuse; see NoInternet for what the VM really has.
 	NoInternet bool
 }
 
@@ -199,30 +196,33 @@ func (c *Client) Create(ctx context.Context, r CreateRequest) (Sandbox, error) {
 	return sb, nil
 }
 
-// Get returns one VM as the instance has it. It carries no AccessToken.
-func (c *Client) Get(ctx context.Context, id string) (Sandbox, error) {
+// NoInternet asks the instance whether a VM is without internet. Only
+// allowInternetAccess: false says so, spelled exactly like that: a server that
+// does not know the field leaves it out.
+func (c *Client) NoInternet(ctx context.Context, id string) (bool, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+"/sandboxes/"+url.PathEscape(id), nil)
 	if err != nil {
-		return Sandbox{}, err
+		return false, err
 	}
 	req.Header.Set("X-API-Key", c.APIKey)
 	resp, err := c.http().Do(req)
 	if err != nil {
-		return Sandbox{}, fmt.Errorf("sandboxd get %s: %w", id, err)
+		return false, fmt.Errorf("sandboxd get %s: %w", id, err)
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return Sandbox{}, fmt.Errorf("sandboxd get %s: %w", id, err)
+		return false, fmt.Errorf("sandboxd get %s: %w", id, err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return Sandbox{}, &HTTPError{Op: "get", Status: resp.StatusCode, Body: truncate(raw)}
+		return false, &HTTPError{Op: "get", Status: resp.StatusCode, Body: truncate(raw)}
 	}
-	var sb Sandbox
-	if err := json.Unmarshal(raw, &sb); err != nil || sb.ID != id {
-		return Sandbox{}, fmt.Errorf("sandboxd get %s: unexpected response %q", id, truncate(raw))
+	// A map, because a struct field also takes other spellings of its name.
+	var vm map[string]any
+	if err := json.Unmarshal(raw, &vm); err != nil || vm["sandboxID"] != id {
+		return false, fmt.Errorf("sandboxd get %s: unexpected response %q", id, truncate(raw))
 	}
-	return sb, nil
+	return vm["allowInternetAccess"] == false, nil
 }
 
 // Destroy deletes a VM. Deleting one that is already gone succeeds.

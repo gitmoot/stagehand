@@ -89,6 +89,7 @@ Agent stage keys (`agent: omp`):
 | `max_calls` | The most model calls one attempt may make, at least 1. Left out: no cap (see [Agent stages](#agent-stages)) |
 | `max_attempts` | The most attempts of the stage in one run, at least 1, whatever starts them. Left out: no cap (see [Agent stages](#agent-stages)) |
 | `max_output_tokens` | The most output tokens one model call may ask for when it leaves the runner, at least 1; the omp auth-gateway adds an allowance for thinking. Only with `model: anthropic/<model>`. Left out: omp's own value, 128,000 for current Claude models (see [Agent stages](#agent-stages)) |
+| `search_engine` | The one engine `web_search` asks: `parallel` or `exa`. Left out: omp tries its engines one after the other until one answers (see [Agent stages](#agent-stages)) |
 | `web` | `false`: the agent's VM has no internet, only the model gateway. Not together with `web_search`. Left out: the VM reaches the internet (see [Agent stages](#agent-stages)) |
 | `system_prompt` | Replaces omp's general coding-assistant text in front of the prompt. Left out: omp's text stays (see [Agent stages](#agent-stages)) |
 | `timeout` | Required for agent stages |
@@ -143,6 +144,13 @@ omp -p --mode=json --no-session --no-skills --no-rules --no-extensions --no-lsp 
     told so, and in its JSON answer the escapes are the plain characters again. For such a stage a
     small omp settings file goes along that switches omp's keywords (`ultrathink` and the like) off.
   - Your own `prompt` is not changed, so leave `@path` out of it.
+- **Web search:** the search words go unmasked to a search engine, and what it finds goes to the
+  model. omp tries Parallel first; when an engine fails it goes on to the next: the model's own
+  provider, then Exa, Firecrawl, Startpage, DuckDuckGo, Google and others. So the receiver can
+  change from call to call. With `search_engine: parallel` (or `exa`) only that engine is asked,
+  and when it fails the agent is told that the search failed. One exception stays: words that
+  search only `site:news.ycombinator.com` go to Hacker News' own search (`hn.algolia.com`) first.
+  `read` is not bound by this: it opens the address the agent gives it.
 - **Success is read from omp's event stream, not its exit code.** omp exits 0 even when a turn
   fails. A failed turn, a retry omp gave up on, a cut-off answer or a stream with no final
   `agent_end` all fail the stage.

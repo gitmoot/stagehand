@@ -260,6 +260,49 @@ func TestInputsGoInThePromptWithoutAFileTool122(t *testing.T) {
 	}
 }
 
+// omp gets the named engine and an empty fallback list; with both, omp 19.8.7
+// tries no other engine (#162). A stage without the field gets no settings.
+func TestSearchEngineIsTheOnlyOne162(t *testing.T) {
+	const parallel = "modelRoles: {web: web/parallel}\nretry: {fallbackChains: {web: []}}\n"
+	for _, c := range []struct {
+		name, engine, input, want string
+		tools                     []string
+		inline                    bool
+	}{
+		{name: "left out", input: "rows.json"},
+		{name: "with read", engine: "parallel", input: "rows.json", want: parallel},
+		{name: "inputs in the prompt", engine: "parallel", input: "rows.json", tools: []string{"web_search"}, inline: true,
+			want: "magicKeywords: {enabled: false}\n" + parallel},
+		{name: "input with the settings' name", engine: "parallel", input: "omp-plain-prompt.yml"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			job := newJob(t, 1)
+			job.Stage.Tools, job.Stage.SearchEngine, job.Stage.Inputs = c.tools, c.engine, []string{c.input}
+			if err := os.WriteFile(filepath.Join(job.WorkDir, c.input), []byte("data"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			be := &fakeBackend{lines: []string{msg(`{"ok":true}`, 0.1), end}}
+			res := Executor{Backend: be}.Execute(context.Background(), job)
+			if c.engine != "" && c.want == "" {
+				if res.Outcome != stage.Failed || !strings.Contains(res.Summary, "use another") || be.got.Args != nil {
+					t.Errorf("%s: %s, started %t", res.Outcome, res.Summary, be.got.Args != nil)
+				}
+				return
+			}
+			if res.Outcome != stage.Succeeded {
+				t.Fatalf("%s: %s", res.Outcome, res.Summary)
+			}
+			name, given := strings.CutPrefix(be.got.Args[0], "--config=")
+			if given != (c.want != "") || string(be.got.Files[name]) != c.want {
+				t.Errorf("args start %q, settings %q; want %q", be.got.Args[0], be.got.Files[name], c.want)
+			}
+			if sent := be.got.Files[c.input] != nil; sent == c.inline {
+				t.Errorf("input sent as a file: %t", sent)
+			}
+		})
+	}
+}
+
 // Whatever the data holds, it stays between its own tags and names no file
 // for omp to open.
 func TestInlinedDataCannotLeaveItsTags122(t *testing.T) {
