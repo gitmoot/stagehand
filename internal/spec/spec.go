@@ -163,7 +163,13 @@ type Stage struct {
 	// MaxOutputTokens caps the output tokens one model call may ask for.
 	// nil: no cap. See OutputLimit.
 	MaxOutputTokens *int `yaml:"max_output_tokens,omitempty"`
+	// Web false takes the internet away from the agent's VM. nil or true: the
+	// VM reaches it. See NoWeb.
+	Web *bool `yaml:"web,omitempty"`
 }
+
+// NoWeb reports a stage whose VM must not reach the internet.
+func (s Stage) NoWeb() bool { return s.Web != nil && !*s.Web }
 
 // Kind classifies a validated stage.
 func (s Stage) Kind() Kind {
@@ -269,6 +275,7 @@ func refuseBlankLimits(raw []byte) error {
 			MaxAttempts yaml.Node `yaml:"max_attempts"`
 			MaxOutput   yaml.Node `yaml:"max_output_tokens"`
 			System      yaml.Node `yaml:"system_prompt"`
+			Web         yaml.Node `yaml:"web"`
 		} `yaml:"stages"`
 	}
 	if err := yaml.Unmarshal(raw, &doc); err != nil {
@@ -293,6 +300,9 @@ func refuseBlankLimits(raw []byte) error {
 		}
 		if blank(st.MaxOutput) {
 			return fmt.Errorf("stage %q: max_output_tokens has no value; give a number, or leave max_output_tokens out for no cap", st.ID)
+		}
+		if blank(st.Web) {
+			return fmt.Errorf("stage %q: web has no value; use false for no internet, or leave web out", st.ID)
 		}
 		if text := ""; !st.System.IsZero() && (st.System.Decode(&text) != nil || strings.TrimSpace(text) == "") {
 			return fmt.Errorf("stage %q: system_prompt has no text; give it, or leave system_prompt out for omp's own", st.ID)
@@ -469,7 +479,7 @@ func (st Stage) validate() []error {
 			"prompt_file": st.PromptFile != "", "inputs": len(st.Inputs) > 0, "output": st.Output != "",
 			"tools": st.Tools != nil, "max_cost": st.MaxCost != 0, "max_calls": st.MaxCalls != nil,
 			"max_attempts": st.MaxAttempts != nil, "max_output_tokens": st.MaxOutputTokens != nil,
-			"system_prompt": st.SystemPrompt != "",
+			"system_prompt": st.SystemPrompt != "", "web": st.Web != nil,
 		} {
 			if set {
 				add("%s is only for agent stages", key)
@@ -537,6 +547,9 @@ func (st Stage) validateAgent() []error {
 		if !slices.Contains(AllowedAgentTools, t) {
 			add("tools: %q is not allowed; agent stages may use only %s", t, strings.Join(AllowedAgentTools, ", "))
 		}
+	}
+	if st.NoWeb() && slices.Contains(st.AgentTools(), "web_search") {
+		add("web: false does not go with the web_search tool; list tools without it (left out, tools are %s)", strings.Join(DefaultAgentTools, ", "))
 	}
 	return errs
 }

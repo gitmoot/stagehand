@@ -84,11 +84,12 @@ Agent stage keys (`agent: omp`):
 | `prompt` or `prompt_file` | The instructions. `prompt_file` is resolved relative to the spec's directory and must be a regular file, not a symlink |
 | `inputs` | Files from `$STAGEHAND_WORK` copied into the agent's working directory, each a regular file of at most 64 MiB. A stage with neither `read` nor `grep` gets their text in its prompt instead (see [Agent stages](#agent-stages)) |
 | `output` | Required. File in `$STAGEHAND_WORK` that the **runner** writes from the agent's final answer, which must be JSON |
-| `tools` | Read-only omp tools: `read`, `web_search`, `grep`, `glob`. Left out: `read, web_search`. An empty list (`tools: []`): no tools at all, so the agent sees only its prompt and omp's own text (see [Agent stages](#agent-stages)). `tools:` without a value is an error |
+| `tools` | Read-only omp tools: `read` (also opens web addresses, see `web`), `web_search`, `grep`, `glob`. Left out: `read, web_search`. An empty list (`tools: []`): no tools at all, so the agent sees only its prompt and omp's own text (see [Agent stages](#agent-stages)). `tools:` without a value is an error |
 | `max_cost` | Required. Usage cap per attempt, in omp's list-price units (USD for API pricing) |
 | `max_calls` | The most model calls one attempt may make, at least 1. Left out: no cap (see [Agent stages](#agent-stages)) |
 | `max_attempts` | The most attempts of the stage in one run, at least 1, whatever starts them. Left out: no cap (see [Agent stages](#agent-stages)) |
 | `max_output_tokens` | The most output tokens one model call may ask for when it leaves the runner, at least 1; the omp auth-gateway adds an allowance for thinking. Only with `model: anthropic/<model>`. Left out: omp's own value, 128,000 for current Claude models (see [Agent stages](#agent-stages)) |
+| `web` | `false`: the agent's VM has no internet, only the model gateway. Not together with `web_search`. Left out: the VM reaches the internet (see [Agent stages](#agent-stages)) |
 | `system_prompt` | Replaces omp's general coding-assistant text in front of the prompt. Left out: omp's text stays (see [Agent stages](#agent-stages)) |
 | `timeout` | Required for agent stages |
 
@@ -243,6 +244,11 @@ uid 1000), and the VM is destroyed afterwards.
   `apiKey` names `ANTHROPIC_API_KEY`, which already holds the token, so the token is never
   written to the VM's disk. A role (`@smol`, or the legacy `pi/smol`) is left to omp. The
   provider must be in the omp auth-gateway's catalog and in the guest omp's model list.
+- **No internet (`web: false`):** a VM normally reaches the internet, and a stage with `read` can
+  open web addresses, also one that a text it reads tells it to open. With `web: false` stagehand
+  asks sandboxd for a VM without internet, asks back what the VM has, and starts omp only when
+  sandboxd confirms it. A sandboxd that cannot do this fails the stage before any model call. The
+  model still sees everything the agent reads. The `local` executor refuses such a stage.
 - **Run identity:** every call the run gateway forwards carries `X-Stagehand-Pipeline: <pipeline>`
   and `X-Stagehand-Run: <run id>`, taken from the attempt the token belongs to. Any `X-Stagehand-*`
   header the guest sent is dropped first, so a guest cannot claim another pipeline. `gateway-proxy`

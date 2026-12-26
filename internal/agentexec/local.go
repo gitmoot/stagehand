@@ -45,6 +45,9 @@ func (l Local) Run(ctx context.Context, req Request, onLine func([]byte)) (int, 
 	if req.MaxOutput > 0 {
 		return 0, errors.New("max_output_tokens needs the sandboxd executor: a local omp's model calls do not pass the run gateway that checks them")
 	}
+	if req.NoWeb {
+		return 0, errors.New("web: false needs the sandboxd executor: a local omp reaches whatever this host reaches")
+	}
 	bin := l.Omp
 	if bin == "" {
 		bin = "omp"
