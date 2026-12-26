@@ -134,7 +134,7 @@ func (e *Engine) Trigger(ctx context.Context, req EventRequest) (EventResult, er
 		ContentType: sanitizeContentType(req.ContentType), PayloadPath: final,
 		PayloadBytes: n, PayloadSHA256: hex.EncodeToString(h.Sum(nil)),
 	}
-	stored, dup, err := e.Store.InsertEvent(ctx, ev, sp.Events.MaxQueued, func() error {
+	stored, dup, err := e.Store.InsertEvent(ctx, ev, p.CreatedAt, sp.Events.MaxQueued, func() error {
 		if err := os.Rename(tmp.Name(), final); err != nil {
 			return err
 		}

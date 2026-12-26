@@ -65,10 +65,12 @@ func scanEvent(row interface{ Scan(...any) error }) (Event, error) {
 
 // InsertEvent stores an event unless one with the same pipeline and key
 // exists (duplicate=true, the existing event is returned) or the pipeline
-// already has maxQueued queued events (ErrQueueFull). place is called inside
+// already has maxQueued queued events (ErrQueueFull). It stores nothing
+// (ErrStale) unless the pipeline created at registered still exists: a slow
+// payload must not reach another pipeline of that name. place is called inside
 // the transaction, after the checks and before commit, to move the payload
 // file into place; if it fails nothing is stored.
-func (s *Store) InsertEvent(ctx context.Context, e Event, maxQueued int, place func() error) (Event, bool, error) {
+func (s *Store) InsertEvent(ctx context.Context, e Event, registered time.Time, maxQueued int, place func() error) (Event, bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Event{}, false, err
@@ -80,6 +82,13 @@ func (s *Store) InsertEvent(ctx context.Context, e Event, maxQueued int, place f
 		return existing, true, nil
 	case !errors.Is(err, sql.ErrNoRows):
 		return Event{}, false, err
+	}
+	var same int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pipelines WHERE name=? AND created_at=?`, e.Pipeline, fmtTime(registered)).Scan(&same); err != nil {
+		return Event{}, false, err
+	}
+	if same == 0 {
+		return Event{}, false, fmt.Errorf("pipeline %q was removed while the event came in: %w", e.Pipeline, ErrStale)
 	}
 	var queued int
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM events WHERE pipeline=? AND state=?`, e.Pipeline, EventQueued).Scan(&queued); err != nil {
