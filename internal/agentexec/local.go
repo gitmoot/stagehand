@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"syscall"
 	"time"
@@ -79,6 +80,7 @@ func (l Local) Run(ctx context.Context, req Request, onLine func([]byte)) (int, 
 	cmd.Stdin = nil // omp reads stdin to EOF in json mode; /dev/null ends it
 	cmd.Stdout = outW
 	cmd.Stderr = req.Stderr
+	cmd.WaitDelay = drainGrace // for whoever holds stderr open after omp's exit
 	p, err := procgroup.Start(cmd)
 	outW.Close()
 	if err != nil {
@@ -120,6 +122,9 @@ func (l Local) Run(ctx context.Context, req Request, onLine func([]byte)) (int, 
 	// Leader gone: kill what it left in its group, reap it, then drain what
 	// it wrote. A writer outside the group cannot hold the stage open.
 	code, waitErr := p.Finish()
+	if errors.Is(waitErr, exec.ErrWaitDelay) {
+		waitErr = nil // omp itself ended well; only its stderr stayed open
+	}
 	if req.Release != nil {
 		req.Release(resource)
 	}

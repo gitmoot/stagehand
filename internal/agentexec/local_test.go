@@ -41,6 +41,22 @@ exit 0`)
 	}
 }
 
+// The same for a process that left omp's group and holds only stderr.
+func TestLocalFinishesWhenOmpExitsDespiteProcessHoldingStderr(t *testing.T) {
+	bin := fakeOmp(t, `printf '%s\n' '`+msg(`{"ok":true}`, 0.1)+`' '`+end+`'
+mkfifo left
+setsid sh -c 'echo > left; exec sleep 15' >/dev/null &
+read -r _ < left
+exit 0`)
+	job := newJob(t, 1)
+	be := Local{Omp: bin, Dir: t.TempDir(), Env: []string{"PATH=/usr/bin:/bin"}}
+	start := time.Now()
+	res := Executor{Backend: be}.Execute(context.Background(), job)
+	if d := time.Since(start); res.Outcome != stage.Succeeded || d > 8*time.Second {
+		t.Errorf("%s after %v: %s", res.Outcome, d, res.Summary)
+	}
+}
+
 // The local executor cannot count model calls, so it must not run a stage
 // that relies on the cap.
 func TestLocalRefusesMaxCalls119(t *testing.T) {
