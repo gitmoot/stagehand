@@ -68,8 +68,10 @@ type fakeSandboxd struct {
 	connects    [][2]int64 // stdout and stderr offsets of each Connect
 	ompStreams  int        // omp streams served (Start and Connect)
 	// internet is the value GET /sandboxes/{id} gives allowInternetAccess, as
-	// JSON; "" leaves the field out. getStatus, if set, answers that instead.
+	// JSON; "" leaves the field out. getBody, if set, is its whole answer, and
+	// getStatus an error instead.
 	internet  string
+	getBody   string
 	getStatus int
 }
 
@@ -136,6 +138,10 @@ func (f *fakeSandboxd) handler() http.Handler {
 		defer f.mu.Unlock()
 		if f.getStatus != 0 {
 			http.Error(w, "no", f.getStatus)
+			return
+		}
+		if f.getBody != "" {
+			fmt.Fprint(w, f.getBody)
 			return
 		}
 		body := map[string]any{"sandboxID": r.PathValue("id")}

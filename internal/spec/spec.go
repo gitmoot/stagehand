@@ -266,12 +266,10 @@ func Load(raw []byte) (Spec, error) {
 	return s, nil
 }
 
-// refuseBlankLimits rejects a tools, max_calls, max_attempts,
-// max_output_tokens, system_prompt, max_runs_per_day or user key without a
-// value. Decoded into a Spec it looks like a missing key, which would grant
-// the default tools, any number of calls, attempts, output tokens or runs,
-// omp's own system text, or the runner's own rights, where the author meant to
-// set something else.
+// refuseBlankLimits rejects a key that limits something but has no value.
+// Decoded into a Spec it looks like a missing key, which would silently grant
+// the default, such as no cap or the internet, where the author meant to set
+// something else.
 func refuseBlankLimits(raw []byte) error {
 	var doc struct {
 		MaxRunsPerDay yaml.Node `yaml:"max_runs_per_day"`
