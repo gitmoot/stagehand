@@ -62,6 +62,11 @@ var DefaultAgentTools = []string{"read", "web_search"}
 // AllowedAgentTools are the read-only omp tools a stage may list.
 var AllowedAgentTools = []string{"read", "web_search", "grep", "glob"}
 
+// SearchEngines are the web search engines a stage may name: those of omp's
+// (its models web/<name>) that answer without a credential and without a
+// browser, neither of which the VM has.
+var SearchEngines = []string{"parallel", "exa"}
+
 // AgentEfforts are omp's --thinking levels.
 var AgentEfforts = []string{"off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"}
 
@@ -166,6 +171,9 @@ type Stage struct {
 	// Web false takes the internet away from the agent's VM. nil or true: the
 	// VM reaches it. See NoWeb.
 	Web *bool `yaml:"web,omitempty"`
+	// SearchEngine is the one engine web_search asks (one of SearchEngines);
+	// "" leaves it to omp, which goes on to another when one fails.
+	SearchEngine string `yaml:"search_engine,omitempty"`
 }
 
 // NoWeb reports a stage whose VM must not reach the internet.
@@ -276,6 +284,7 @@ func refuseBlankLimits(raw []byte) error {
 			MaxOutput   yaml.Node `yaml:"max_output_tokens"`
 			System      yaml.Node `yaml:"system_prompt"`
 			Web         yaml.Node `yaml:"web"`
+			Engine      yaml.Node `yaml:"search_engine"`
 		} `yaml:"stages"`
 	}
 	if err := yaml.Unmarshal(raw, &doc); err != nil {
@@ -303,6 +312,9 @@ func refuseBlankLimits(raw []byte) error {
 		}
 		if blank(st.Web) {
 			return fmt.Errorf("stage %q: web has no value; use false for no internet, or leave web out", st.ID)
+		}
+		if name := ""; !st.Engine.IsZero() && (st.Engine.Decode(&name) != nil || name == "") {
+			return fmt.Errorf("stage %q: search_engine has no value; use one of %s, or leave search_engine out", st.ID, strings.Join(SearchEngines, ", "))
 		}
 		if text := ""; !st.System.IsZero() && (st.System.Decode(&text) != nil || strings.TrimSpace(text) == "") {
 			return fmt.Errorf("stage %q: system_prompt has no text; give it, or leave system_prompt out for omp's own", st.ID)
@@ -480,6 +492,7 @@ func (st Stage) validate() []error {
 			"tools": st.Tools != nil, "max_cost": st.MaxCost != 0, "max_calls": st.MaxCalls != nil,
 			"max_attempts": st.MaxAttempts != nil, "max_output_tokens": st.MaxOutputTokens != nil,
 			"system_prompt": st.SystemPrompt != "", "web": st.Web != nil,
+			"search_engine": st.SearchEngine != "",
 		} {
 			if set {
 				add("%s is only for agent stages", key)
@@ -546,6 +559,14 @@ func (st Stage) validateAgent() []error {
 	for _, t := range st.Tools {
 		if !slices.Contains(AllowedAgentTools, t) {
 			add("tools: %q is not allowed; agent stages may use only %s", t, strings.Join(AllowedAgentTools, ", "))
+		}
+	}
+	if st.SearchEngine != "" {
+		if !slices.Contains(SearchEngines, st.SearchEngine) {
+			add("search_engine %q: use one of %s", st.SearchEngine, strings.Join(SearchEngines, ", "))
+		}
+		if !slices.Contains(st.AgentTools(), "web_search") {
+			add("search_engine needs web_search in tools")
 		}
 	}
 	if st.NoWeb() && slices.Contains(st.AgentTools(), "web_search") {

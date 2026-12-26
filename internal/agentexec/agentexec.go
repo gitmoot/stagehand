@@ -168,13 +168,26 @@ func (x Executor) Execute(ctx context.Context, job stage.Job) stage.Result {
 	if err != nil {
 		return fail("%v", err)
 	}
+	settings := ""
 	if st.InlineInputs() {
 		// The prompt carries the inputs. Words in their text, such as
 		// "ultrathink", must not add omp's hidden notices or change the
 		// effort.
-		const settings = "omp-plain-prompt.yml"
-		files = map[string][]byte{settings: []byte("magicKeywords: {enabled: false}\n")}
-		args = append([]string{"--config=" + settings}, args...)
+		files = map[string][]byte{}
+		settings = "magicKeywords: {enabled: false}\n"
+	}
+	if st.SearchEngine != "" {
+		// The empty list is what stops omp from going on to other engines:
+		// without one it uses its own.
+		settings += "modelRoles: {web: web/" + st.SearchEngine + "}\nretry: {fallbackChains: {web: []}}\n"
+	}
+	if settings != "" {
+		const name = "omp-plain-prompt.yml"
+		if files[name] != nil {
+			return fail("input %s: stagehand gives omp its settings under this name; use another", name)
+		}
+		files[name] = []byte(settings)
+		args = append([]string{"--config=" + name}, args...)
 	}
 
 	runCtx, cancel := context.WithCancelCause(ctx)
