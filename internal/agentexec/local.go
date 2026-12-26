@@ -22,6 +22,10 @@ const localKillGrace = 5 * time.Second
 // process that escaped the group could otherwise hold the pipe open forever.
 const drainGrace = 2 * time.Second
 
+// stderrGrace is the same for stderr. It is short: the answer is complete by
+// then, and the stage's deadline must not pass while it waits (#169).
+const stderrGrace = 250 * time.Millisecond
+
 // Local runs omp as a process on the runner's host.
 //
 // It is NOT a sandbox: omp's read tool can read any file the runner can, and
@@ -80,7 +84,7 @@ func (l Local) Run(ctx context.Context, req Request, onLine func([]byte)) (int, 
 	cmd.Stdin = nil // omp reads stdin to EOF in json mode; /dev/null ends it
 	cmd.Stdout = outW
 	cmd.Stderr = req.Stderr
-	cmd.WaitDelay = drainGrace // for whoever holds stderr open after omp's exit
+	cmd.WaitDelay = stderrGrace // for whoever holds stderr open after omp's exit
 	p, err := procgroup.Start(cmd)
 	outW.Close()
 	if err != nil {
