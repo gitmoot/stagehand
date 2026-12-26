@@ -169,7 +169,8 @@ func (e *Engine) RunDir(runID int64) string {
 
 // AddPipeline validates and registers a spec. With replace it overwrites an
 // existing pipeline of the same name (runs already created keep their
-// snapshot). With enable it also enables the pipeline.
+// snapshot). With enable it also enables the pipeline. A new name is refused
+// while events of an earlier pipeline of that name wait: they would start.
 func (e *Engine) AddPipeline(ctx context.Context, raw []byte, sourceDir string, replace, enable bool) (store.Pipeline, error) {
 	sp, err := spec.Load(raw)
 	if err != nil {
@@ -184,6 +185,13 @@ func (e *Engine) AddPipeline(ctx context.Context, raw []byte, sourceDir string, 
 	existing, err := e.Store.GetPipeline(ctx, sp.Name)
 	switch {
 	case errors.Is(err, store.ErrNotFound):
+		waiting, err := e.Store.ListEvents(ctx, sp.Name, store.EventQueued, 1)
+		if err != nil {
+			return store.Pipeline{}, err
+		}
+		if len(waiting) > 0 {
+			return store.Pipeline{}, fmt.Errorf("event %d of an earlier pipeline %q still waits and would start now; discard it with drop-event (events --pipeline %s --state queued lists all)", waiting[0].ID, sp.Name, sp.Name)
+		}
 		p := store.Pipeline{Name: sp.Name, SpecYAML: raw, SpecHash: spec.Hash(raw), SourceDir: sourceDir, CreatedAt: now, UpdatedAt: now, MaxRunning: sp.RunLimit(), MaxRunsPerDay: sp.DayLimit()}
 		if enable {
 			p.Enabled = true

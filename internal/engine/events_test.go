@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1052,6 +1053,39 @@ func TestDroppedEventNeverRunsEvenIfItsFileSurvives(t *testing.T) {
 	if h.ex.callCount("a") != 0 {
 		t.Fatal("a dropped event ran")
 	}
+}
+
+// An event that never started outlives its pipeline. Registering the name again
+// used to start it, two days late and with the new spec.
+func TestARemovedPipelinesWaitingEventNeverStartsUnderANewOne(t *testing.T) {
+	h := newHarness(t, nil)
+	h.add(eventPipeline, true)
+	ctx := context.Background()
+	h.trigger("started", "x")
+	h.drain()
+	old, _ := h.trigger("waits", "secret")
+	if err := h.eng.RemovePipeline(ctx, "ev"); err != nil {
+		t.Fatal(err)
+	}
+	for _, replace := range []bool{false, true} {
+		_, err := h.eng.AddPipeline(ctx, []byte(eventPipeline), "/src", replace, true)
+		if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("event %d ", old.Event.ID)) {
+			t.Fatalf("add with replace=%v while an old event waits: %v", replace, err)
+		}
+	}
+	if ev, _ := h.eng.Store.GetEvent(ctx, old.Event.ID); ev.State != store.EventQueued {
+		t.Fatalf("the refused add changed the event to %s", ev.State)
+	}
+	if _, err := h.eng.DropEvent(ctx, old.Event.ID); err != nil {
+		t.Fatal(err)
+	}
+	h.add(eventPipeline, true)
+	h.drain()
+	if n := h.ex.callCount("a"); n != 1 {
+		t.Fatalf("stage ran %d times, want only the event from before the removal", n)
+	}
+	h.trigger("new", "y")
+	h.add(eventPipeline, true) // a waiting event of the registered pipeline itself is no obstacle to an update
 }
 
 // The reviewer's scenario: a payload whose bytes were written long ago (a
