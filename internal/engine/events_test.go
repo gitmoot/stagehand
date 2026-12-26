@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -946,8 +947,12 @@ func TestSweepSparesAPayloadWhoseIntakeHasNotCommitted(t *testing.T) {
 	peer := New(other, h.eng.Home, nil, nil, nil)
 	peer.Now = func() time.Time { return h.now }
 	var swept bool
+	registered, err := h.eng.Store.GetPipeline(ctx, "ev")
+	if err != nil {
+		t.Fatal(err)
+	}
 	_, _, err = h.eng.Store.InsertEvent(ctx, store.Event{Pipeline: "ev", Key: "k", Source: SourceHTTP, ReceivedAt: h.now,
-		PayloadPath: filepath.Join(h.eng.payloadDir(), "placed.payload")}, 3, func() error {
+		PayloadPath: filepath.Join(h.eng.payloadDir(), "placed.payload")}, registered.CreatedAt, 3, func() error {
 		os.MkdirAll(h.eng.payloadDir(), 0o700)
 		if err := os.WriteFile(filepath.Join(h.eng.payloadDir(), "placed.payload"), []byte("deck"), 0o600); err != nil {
 			return err
@@ -1086,6 +1091,59 @@ func TestARemovedPipelinesWaitingEventNeverStartsUnderANewOne(t *testing.T) {
 	}
 	h.trigger("new", "y")
 	h.add(eventPipeline, true) // a waiting event of the registered pipeline itself is no obstacle to an update
+}
+
+// swapReader runs do when the payload has been read to its end.
+type swapReader struct {
+	io.Reader
+	do func()
+}
+
+func (r *swapReader) Read(b []byte) (int, error) {
+	n, err := r.Reader.Read(b)
+	if err == io.EOF && r.do != nil {
+		r.do()
+		r.do = nil
+	}
+	return n, err
+}
+
+// The pipeline is removed, or removed and registered again, while a slow
+// payload is still being read. The event belongs to the old registration.
+func TestAnEventIsNotStoredForAnotherRegistrationThanItCameFor(t *testing.T) {
+	for _, again := range []bool{false, true} {
+		h := newHarness(t, nil)
+		h.add(eventPipeline, true)
+		ctx := context.Background()
+		_, err := h.eng.Trigger(ctx, EventRequest{Pipeline: "ev", Key: "slow", Source: SourceCLI, MaxBytes: 1 << 20, Payload: &swapReader{strings.NewReader("x"), func() {
+			if err := h.eng.RemovePipeline(ctx, "ev"); err != nil {
+				t.Error(err)
+			}
+			h.now = h.now.Add(time.Second)
+			if again {
+				h.add(eventPipeline, true)
+			}
+		}}})
+		if !errors.Is(err, store.ErrStale) {
+			t.Fatalf("registered again %v: %v, want ErrStale", again, err)
+		}
+		if evs, _ := h.eng.Store.ListEvents(ctx, "", "", 5); len(evs) != 0 {
+			t.Fatalf("registered again %v: stored %+v", again, evs)
+		}
+		if files, _ := os.ReadDir(h.eng.payloadDir()); len(files) != 0 {
+			t.Fatalf("registered again %v: %d payload files left", again, len(files))
+		}
+	}
+	// An update keeps the registration: the event is accepted.
+	h := newHarness(t, nil)
+	h.add(eventPipeline, true)
+	res, err := h.eng.Trigger(context.Background(), EventRequest{Pipeline: "ev", Key: "slow", Source: SourceCLI, MaxBytes: 1 << 20, Payload: &swapReader{strings.NewReader("x"), func() {
+		h.now = h.now.Add(time.Second)
+		h.add(eventPipeline, true)
+	}}})
+	if err != nil || res.Event.ID == 0 {
+		t.Fatalf("event during an update: %+v, %v", res, err)
+	}
 }
 
 // The reviewer's scenario: a payload whose bytes were written long ago (a

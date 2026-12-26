@@ -85,7 +85,7 @@ func checkRunLimit(t *testing.T, s *Store) {
 	}
 	var events []Event
 	for _, key := range []string{"k1", "k2"} {
-		ev, _, err := s.InsertEvent(ctx, Event{Pipeline: "p", Key: key, Source: "http", ReceivedAt: base, PayloadPath: "/" + key}, 5, func() error { return nil })
+		ev, _, err := s.InsertEvent(ctx, Event{Pipeline: "p", Key: key, Source: "http", ReceivedAt: base, PayloadPath: "/" + key}, base, 5, func() error { return nil })
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -235,7 +235,7 @@ func TestStaleRegistrationAdmitsNothing(t *testing.T) {
 	if runs, err := s.ListRuns(ctx, "p", 10); err != nil || len(runs) != 0 {
 		t.Fatalf("runs %+v, %v; want none", runs, err)
 	}
-	ev, _, err := s.InsertEvent(ctx, Event{Pipeline: "p", Key: "k", Source: "http", ReceivedAt: base, PayloadPath: "/k"}, 5, func() error { return nil })
+	ev, _, err := s.InsertEvent(ctx, Event{Pipeline: "p", Key: "k", Source: "http", ReceivedAt: base, PayloadPath: "/k"}, base, 5, func() error { return nil })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -271,15 +271,19 @@ func TestInsertEventIsIdempotentInsideTheTransaction(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	ev := Event{Pipeline: "p", Key: "k", Source: "http", ReceivedAt: time.Now(), PayloadPath: "/a"}
+	base := time.Now()
+	if err := s.InsertPipeline(context.Background(), Pipeline{Name: "p", SpecYAML: []byte("x"), SpecHash: "h", SourceDir: "/", CreatedAt: base, UpdatedAt: base}); err != nil {
+		t.Fatal(err)
+	}
+	ev := Event{Pipeline: "p", Key: "k", Source: "http", ReceivedAt: base, PayloadPath: "/a"}
 	placed := 0
 	place := func() error { placed++; return nil }
-	first, dup, err := s.InsertEvent(context.Background(), ev, 5, place)
+	first, dup, err := s.InsertEvent(context.Background(), ev, base, 5, place)
 	if err != nil || dup {
 		t.Fatalf("first: dup=%v err=%v", dup, err)
 	}
 	ev.PayloadPath = "/b"
-	second, dup, err := s.InsertEvent(context.Background(), ev, 5, place)
+	second, dup, err := s.InsertEvent(context.Background(), ev, base, 5, place)
 	if err != nil || !dup || second.ID != first.ID || second.PayloadPath != "/a" {
 		t.Fatalf("second: %+v dup=%v err=%v; want the first event as a duplicate", second, dup, err)
 	}
