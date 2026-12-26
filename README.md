@@ -517,6 +517,8 @@ stages:
 - When `max_queued` events are already waiting, a new trigger is refused and nothing is stored, so
   the caller knows to retry. Accepted events are never lost or run twice.
 - A disabled pipeline refuses events; its queued events wait until it is enabled again.
+- `remove` leaves queued events behind. `add` refuses that name until they are discarded with
+  `drop-event`, so an old event cannot start under a new pipeline.
 - **Schedule and events on one pipeline:** whichever has waited longer gets the next run, the due
   schedule or the oldest queued event. A schedule that is due again every time a run ends cannot
   starve events, and a stream of events cannot starve the schedule.
