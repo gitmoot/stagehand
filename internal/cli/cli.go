@@ -381,6 +381,13 @@ func (a *app) remove(ctx context.Context, args []string) error {
 		return err
 	}
 	fmt.Fprintf(a.stdout, "pipeline %s removed; its runs are kept\n", pos[0])
+	waiting, err := a.engine.Store.QueuedEventCount(ctx, pos[0])
+	if err != nil {
+		return err
+	}
+	if waiting > 0 {
+		fmt.Fprintf(a.stdout, "its queued events still wait (%d); the name is free again once each is discarded with drop-event\n", waiting)
+	}
 	return nil
 }
 

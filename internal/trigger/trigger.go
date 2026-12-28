@@ -150,7 +150,7 @@ func (h Handler) serve(w http.ResponseWriter, r *http.Request) {
 		h.fail(w, r, http.StatusNotFound, "no such pipeline")
 	case errors.Is(err, engine.ErrEventsDisabled):
 		h.fail(w, r, http.StatusNotFound, err.Error())
-	case errors.Is(err, engine.ErrPipelineDisabled):
+	case errors.Is(err, engine.ErrPipelineDisabled), errors.Is(err, store.ErrStale):
 		h.fail(w, r, http.StatusConflict, err.Error())
 	case errors.Is(err, store.ErrQueueFull):
 		w.Header().Set("Retry-After", "60")

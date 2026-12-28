@@ -185,12 +185,12 @@ func (e *Engine) AddPipeline(ctx context.Context, raw []byte, sourceDir string, 
 	existing, err := e.Store.GetPipeline(ctx, sp.Name)
 	switch {
 	case errors.Is(err, store.ErrNotFound):
-		waiting, err := e.Store.ListEvents(ctx, sp.Name, store.EventQueued, 1)
+		waiting, err := e.Store.QueuedEventCount(ctx, sp.Name)
 		if err != nil {
 			return store.Pipeline{}, err
 		}
-		if len(waiting) > 0 {
-			return store.Pipeline{}, fmt.Errorf("event %d of an earlier pipeline %q still waits and would start now; discard it with drop-event (events --pipeline %s --state queued lists all)", waiting[0].ID, sp.Name, sp.Name)
+		if waiting > 0 {
+			return store.Pipeline{}, fmt.Errorf("queued events of an earlier pipeline %q still wait (%d) and would start under this one; discard each with drop-event (events --pipeline %s --state queued --limit %d lists them)", sp.Name, waiting, sp.Name, waiting)
 		}
 		p := store.Pipeline{Name: sp.Name, SpecYAML: raw, SpecHash: spec.Hash(raw), SourceDir: sourceDir, CreatedAt: now, UpdatedAt: now, MaxRunning: sp.RunLimit(), MaxRunsPerDay: sp.DayLimit()}
 		if enable {

@@ -24,6 +24,7 @@ import (
 
 	"github.com/gitmoot/stagehand/internal/modelgw"
 	"github.com/gitmoot/stagehand/internal/omp"
+	"github.com/gitmoot/stagehand/internal/spec"
 	"github.com/gitmoot/stagehand/internal/stage"
 )
 
@@ -134,6 +135,8 @@ type runLog struct {
 	buf *bufio.Writer
 	// open is set while the last line, from stderr, has no end yet.
 	open bool
+	// cut is set after a failed write, which may have left part of a line.
+	cut bool
 }
 
 func newRunLog(to io.Writer) *runLog { return &runLog{to: to, buf: bufio.NewWriter(to)} }
@@ -141,13 +144,17 @@ func newRunLog(to io.Writer) *runLog { return &runLog{to: to, buf: bufio.NewWrit
 // put adds p. A bufio.Writer refuses everything after an error, so it starts
 // anew then, on a new line.
 func (l *runLog) put(p []byte, flush bool) {
+	if l.cut && len(p) > 0 {
+		l.cut = false
+		l.buf.WriteByte('\n') // an error stays in buf and shows below
+	}
 	_, err := l.buf.Write(p)
 	if err == nil && flush {
 		err = l.buf.Flush()
 	}
 	if err != nil {
 		l.buf.Reset(l.to)
-		l.open = true
+		l.open, l.cut = false, true
 	}
 }
 
@@ -238,12 +245,8 @@ func (x Executor) Execute(ctx context.Context, job stage.Job) stage.Result {
 		settings += "modelRoles: {web: web/" + st.SearchEngine + "}\nretry: {fallbackChains: {web: []}}\n"
 	}
 	if settings != "" {
-		const name = "omp-plain-prompt.yml"
-		if files[name] != nil {
-			return fail("input %s: stagehand gives omp its settings under this name; use another", name)
-		}
-		files[name] = []byte(settings)
-		args = append([]string{"--config=" + name}, args...)
+		files[spec.AgentSettingsFile] = []byte(settings)
+		args = append([]string{"--config=" + spec.AgentSettingsFile}, args...)
 	}
 
 	runCtx, cancel := context.WithCancelCause(ctx)

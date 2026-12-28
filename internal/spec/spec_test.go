@@ -145,6 +145,7 @@ func TestInvalidSpecs(t *testing.T) {
 		{"web on a shell stage", "name: p\nstages:\n  - {id: a, cmd: 'true', web: false}\n", "web is only for agent stages"},
 		{"search_engine unknown", "name: p\nstages:\n  - {id: a, agent: omp, prompt: x, output: o.json, max_cost: 1, timeout: 1m, search_engine: google}\n", `search_engine "google": use one of parallel, exa`},
 		{"search_engine without web_search", "name: p\nstages:\n  - {id: a, agent: omp, prompt: x, output: o.json, max_cost: 1, timeout: 1m, tools: [read], search_engine: exa}\n", "search_engine needs web_search in tools"},
+		{"search_engine with an input under the settings' name", "name: p\nstages:\n  - {id: g, cmd: x}\n  - {id: a, needs: [g], agent: omp, prompt: x, inputs: [omp-plain-prompt.yml], output: o.json, max_cost: 1, timeout: 1m, search_engine: exa}\n", "use another name"},
 		{"search_engine without a value", "name: p\nstages:\n  - {id: a, agent: omp, prompt: x, output: o.json, max_cost: 1, timeout: 1m, search_engine: }\n", "search_engine has no value"},
 		{"search_engine empty", "name: p\nstages:\n  - {id: a, agent: omp, prompt: x, output: o.json, max_cost: 1, timeout: 1m, search_engine: ''}\n", "search_engine has no value"},
 		{"search_engine on a shell stage", "name: p\nstages:\n  - {id: a, cmd: 'true', search_engine: exa}\n", "search_engine is only for agent stages"},

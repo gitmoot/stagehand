@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -1074,7 +1073,7 @@ func TestARemovedPipelinesWaitingEventNeverStartsUnderANewOne(t *testing.T) {
 	}
 	for _, replace := range []bool{false, true} {
 		_, err := h.eng.AddPipeline(ctx, []byte(eventPipeline), "/src", replace, true)
-		if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("event %d ", old.Event.ID)) {
+		if err == nil || !strings.Contains(err.Error(), "still wait (1)") {
 			t.Fatalf("add with replace=%v while an old event waits: %v", replace, err)
 		}
 	}
