@@ -89,6 +89,15 @@ func TestWebFalseTakesTheInternetAway163(t *testing.T) {
 	}
 }
 
+// Without read or grep the inputs go into the prompt, so none can take the
+// place of omp's settings file.
+func TestSettingsNameIsFreeForInputsInThePrompt(t *testing.T) {
+	raw := "name: p\nstages:\n  - {id: g, cmd: x}\n  - {id: a, needs: [g], agent: omp, prompt: x, inputs: [omp-plain-prompt.yml], output: o.json, max_cost: 1, timeout: 1m, tools: [web_search], search_engine: exa}\n"
+	if _, err := Load([]byte(raw)); err != nil {
+		t.Error(err)
+	}
+}
+
 func TestInvalidSpecs(t *testing.T) {
 	cases := []struct {
 		name, yaml, want string
