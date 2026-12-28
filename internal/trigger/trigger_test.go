@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -115,6 +116,21 @@ func TestSignedCallQueuesAndDuplicateIsAnsweredOnce(t *testing.T) {
 	}
 	if evs, _ := eng.Store.ListEvents(context.Background(), "ev", "", 50); len(evs) != 1 {
 		t.Fatalf("%d events", len(evs))
+	}
+}
+
+// The pipeline goes after the call was let in and before its event is stored.
+func TestPipelineRemovedMeanwhileIsAConflict(t *testing.T) {
+	srv, eng := newServer(t)
+	eng.Now = func() time.Time {
+		if err := eng.RemovePipeline(context.Background(), "ev"); err != nil {
+			t.Error(err)
+		}
+		return time.Now()
+	}
+	code, resp := do(t, srv, call{body: []byte("x")})
+	if code != http.StatusConflict || !strings.Contains(resp.Error, "was removed") {
+		t.Errorf("%d %q, want 409 and that it was removed", code, resp.Error)
 	}
 }
 

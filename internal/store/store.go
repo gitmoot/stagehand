@@ -72,6 +72,7 @@ var (
 	// ErrStale is returned when a run would be admitted from a pipeline
 	// registration that changed after the caller read it: replaced (spec
 	// or source directory), disabled, or, for a scheduled slot, rescheduled.
+	// For an event only a removed registration counts; an update keeps it.
 	ErrStale = errors.New("the pipeline changed after it was read")
 	// ErrSkippedRun is returned when resuming a run a usage limit skipped.
 	ErrSkippedRun = errors.New("a usage limit skipped this run; a skipped run is not resumable, and the pipeline's next slot runs as usual")

@@ -67,6 +67,10 @@ var AllowedAgentTools = []string{"read", "web_search", "grep", "glob"}
 // browser, neither of which the VM has.
 var SearchEngines = []string{"parallel", "exa"}
 
+// AgentSettingsFile is the name under which stagehand gives omp its settings,
+// beside the stage's inputs.
+const AgentSettingsFile = "omp-plain-prompt.yml"
+
 // AgentEfforts are omp's --thinking levels.
 var AgentEfforts = []string{"off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"}
 
@@ -565,6 +569,9 @@ func (st Stage) validateAgent() []error {
 		}
 		if !slices.Contains(st.AgentTools(), "web_search") {
 			add("search_engine needs web_search in tools")
+		}
+		if slices.Contains(st.Inputs, AgentSettingsFile) {
+			add("inputs: with search_engine, stagehand gives omp its settings as %s; use another name", AgentSettingsFile)
 		}
 	}
 	if st.NoWeb() && slices.Contains(st.AgentTools(), "web_search") {

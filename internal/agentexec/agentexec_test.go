@@ -295,6 +295,36 @@ func TestLogGoesOnAfterAFailedWrite(t *testing.T) {
 	}
 }
 
+// halfOnce takes half of the first write and then fails.
+type halfOnce struct {
+	strings.Builder
+	failed bool
+}
+
+func (w *halfOnce) Write(p []byte) (int, error) {
+	if !w.failed {
+		w.failed = true
+		n, _ := w.Builder.Write(p[:len(p)/2])
+		return n, io.ErrShortWrite
+	}
+	return w.Builder.Write(p)
+}
+
+// Whatever follows a line that was cut starts on a line of its own.
+func TestLogStartsANewLineAfterACutOne(t *testing.T) {
+	var to halfOnce
+	log := newRunLog(&to)
+	log.line([]byte(`{"cut":1}`))
+	log.flush()
+	io.WriteString(log, "warn")
+	io.WriteString(log, "ing\n")
+	log.line([]byte(`{"kept":1}`))
+	log.flush()
+	if got := to.String(); got != "{\"cut\n"+"warning\n{\"kept\":1}\n" {
+		t.Errorf("log: %q", got)
+	}
+}
+
 // promptFor runs a stage with the given tools and one input, and returns
 // what the backend got.
 func promptFor(t *testing.T, tools []string, input string) (stage.Result, Request, string) {
@@ -342,7 +372,10 @@ func TestInputsGoInThePromptWithoutAFileTool122(t *testing.T) {
 // omp gets the named engine and an empty fallback list; with both, omp 19.8.7
 // tries no other engine (#162). A stage without the field gets no settings.
 func TestSearchEngineIsTheOnlyOne162(t *testing.T) {
-	const parallel = "modelRoles: {web: web/parallel}\nretry: {fallbackChains: {web: []}}\n"
+	const (
+		parallel = "modelRoles: {web: web/parallel}\nretry: {fallbackChains: {web: []}}\n"
+		exa      = "modelRoles: {web: web/exa}\nretry: {fallbackChains: {web: []}}\n"
+	)
 	for _, c := range []struct {
 		name, engine, input, want string
 		tools                     []string
@@ -350,9 +383,8 @@ func TestSearchEngineIsTheOnlyOne162(t *testing.T) {
 	}{
 		{name: "left out", input: "rows.json"},
 		{name: "with read", engine: "parallel", input: "rows.json", want: parallel},
-		{name: "inputs in the prompt", engine: "parallel", input: "rows.json", tools: []string{"web_search"}, inline: true,
-			want: "magicKeywords: {enabled: false}\n" + parallel},
-		{name: "input with the settings' name", engine: "parallel", input: "omp-plain-prompt.yml"},
+		{name: "inputs in the prompt", engine: "exa", input: "rows.json", tools: []string{"web_search"}, inline: true,
+			want: "magicKeywords: {enabled: false}\n" + exa},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			job := newJob(t, 1)
@@ -362,12 +394,6 @@ func TestSearchEngineIsTheOnlyOne162(t *testing.T) {
 			}
 			be := &fakeBackend{lines: []string{msg(`{"ok":true}`, 0.1), end}}
 			res := Executor{Backend: be}.Execute(context.Background(), job)
-			if c.engine != "" && c.want == "" {
-				if res.Outcome != stage.Failed || !strings.Contains(res.Summary, "use another") || be.got.Args != nil {
-					t.Errorf("%s: %s, started %t", res.Outcome, res.Summary, be.got.Args != nil)
-				}
-				return
-			}
 			if res.Outcome != stage.Succeeded {
 				t.Fatalf("%s: %s", res.Outcome, res.Summary)
 			}

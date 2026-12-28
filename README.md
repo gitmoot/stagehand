@@ -570,7 +570,7 @@ curl -sS -X POST http://127.0.0.1:8798/v1/pipelines/deck-review/events \
 | 200 | Duplicate: this event id was already received; the original event and its run are returned |
 | 401 | Missing, stale or wrong signature |
 | 404 | No such pipeline, or it has no `events:` block |
-| 409 | Pipeline disabled |
+| 409 | Pipeline disabled, or removed while the event came in; nothing was stored |
 | 413 | Payload larger than `events.max_payload_bytes` (default 64 MiB) |
 | 429 | Queue full (`Retry-After: 60`); nothing was stored |
 
