@@ -386,7 +386,7 @@ func (a *app) remove(ctx context.Context, args []string) error {
 		return err
 	}
 	if waiting > 0 {
-		fmt.Fprintf(a.stdout, "its queued events still wait (%d); the name is free again once each is discarded with drop-event\n", waiting)
+		fmt.Fprintf(a.stdout, "its queued events still wait (%d); the name is free again once each is discarded with drop-event (events --pipeline %s --state queued --limit %d lists them)\n", waiting, pos[0], waiting)
 	}
 	return nil
 }

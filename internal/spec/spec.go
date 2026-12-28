@@ -570,7 +570,7 @@ func (st Stage) validateAgent() []error {
 		if !slices.Contains(st.AgentTools(), "web_search") {
 			add("search_engine needs web_search in tools")
 		}
-		if slices.Contains(st.Inputs, AgentSettingsFile) {
+		if !st.InlineInputs() && slices.Contains(st.Inputs, AgentSettingsFile) {
 			add("inputs: with search_engine, stagehand gives omp its settings as %s; use another name", AgentSettingsFile)
 		}
 	}
