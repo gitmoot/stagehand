@@ -6,8 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -17,12 +17,15 @@ type cliResult struct {
 	out, errs string
 }
 
-func startCLI(home string, args ...string) chan cliResult {
+func startCLI(t *testing.T, home string, args ...string) chan cliResult {
 	ch := make(chan cliResult, 1)
 	go func() {
+		defer close(ch)
 		code, out, errs := runCLI(home, args...)
 		ch <- cliResult{code, out, errs}
 	}()
+	// Join even on an early Fatal, before removing the command's home.
+	t.Cleanup(func() { awaitCLI(t, "command cleanup", ch) })
 	return ch
 }
 
@@ -37,17 +40,29 @@ func awaitCLI(t *testing.T, what string, ch chan cliResult) cliResult {
 	}
 }
 
+// stageGate returns a YAML command and an idempotent release. Callers defer
+// release so a failed assertion unblocks the stage before CLI cleanup. Bound
+// the wait in the shell too: a killed test binary cannot run its defers.
+func stageGate(t *testing.T) (string, func()) {
+	t.Helper()
+	gate := t.TempDir()
+	path := "'" + strings.ReplaceAll(gate, "'", `'\''`) + "'"
+	cmd := "n=1200; while [ -d " + path + " ]; do n=$((n-1)); [ $n -gt 0 ] || exit 1; sleep 0.05; done"
+	return strconv.Quote(cmd), func() {
+		if err := os.Remove(gate); err != nil && !os.IsNotExist(err) {
+			t.Error(err)
+		}
+	}
+}
+
 // addGated registers pipeline p, whose first stage runs until release is
 // called and whose second needs it, and pipeline q with one short stage.
 func addGated(t *testing.T, home string) (release func()) {
 	t.Helper()
 	dir := t.TempDir()
-	gate := filepath.Join(dir, "gate")
-	if err := syscall.Mkfifo(gate, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	cmd, release := stageGate(t)
 	for name, stages := range map[string]string{
-		"p": "  - {id: first, cmd: 'cat " + gate + "'}\n  - {id: second, cmd: 'true', needs: [first]}\n",
+		"p": "  - {id: first, cmd: " + cmd + "}\n  - {id: second, cmd: 'true', needs: [first]}\n",
 		"q": "  - {id: only, cmd: 'true'}\n",
 	} {
 		path := filepath.Join(dir, name+".yaml")
@@ -56,8 +71,7 @@ func addGated(t *testing.T, home string) (release func()) {
 			t.Fatal(errs)
 		}
 	}
-	// Opening the pipe waits until the stage reads it; closing it ends cat.
-	return func() { os.WriteFile(gate, nil, 0o600) }
+	return release
 }
 
 func eventually(t *testing.T, what string, ok func() bool) {
@@ -134,12 +148,13 @@ func TestServeTakesOverFromAOneOffCommand(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			home := t.TempDir()
 			release := addGated(t, home)
+			defer release()
 			if tc.queue != nil {
-				if r := awaitCLI(t, "queue", startCLI(home, tc.queue...)); r.code != 0 {
+				if r := awaitCLI(t, "queue", startCLI(t, home, tc.queue...)); r.code != 0 {
 					t.Fatal(r.errs)
 				}
 			}
-			holder := startCLI(home, tc.hold...)
+			holder := startCLI(t, home, tc.hold...)
 			awaitFirstStage(t, home)
 
 			log := startServe(t, home)
@@ -155,7 +170,7 @@ func TestServeTakesOverFromAOneOffCommand(t *testing.T) {
 			if code, _, errs := runCLI(home, "serve"); code != 1 || !strings.Contains(errs, "another stagehand process") {
 				t.Errorf("second serve: exit %d, stderr %q; want it refused", code, errs)
 			}
-			contender := startCLI(home, "run", "q", "--wait")
+			contender := startCLI(t, home, "run", "q", "--wait")
 			release()
 
 			h := awaitCLI(t, "the holder", holder)
@@ -188,7 +203,8 @@ func TestServeTakesOverFromAOneOffCommand(t *testing.T) {
 func TestServeStoppedWhileWaitingReleasesItsClaim(t *testing.T) {
 	home := t.TempDir()
 	release := addGated(t, home)
-	holder := startCLI(home, "run", "p")
+	defer release()
+	holder := startCLI(t, home, "run", "p")
 	awaitFirstStage(t, home)
 	t.Run("serve", func(t *testing.T) {
 		waitLog(t, startServe(t, home), `waiting for another stagehand command`)
